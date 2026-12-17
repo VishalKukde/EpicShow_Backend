@@ -1,9 +1,18 @@
 import fs from "fs/promises";
+import mongoose from "mongoose";
 import path from "path";
 import { fileURLToPath } from "url";
 import Booking from "../models/Booking.js";
 import Payment from "../models/Payment.js";
 import { parseShowDateTime } from "../../../utils/Helper.js";
+import Sport from "../models/Sport.js";
+import { cancelPaidBooking, showStartsAtIST } from "../services/booking-payment.service.js";
+import {
+  allSportSeatIds,
+  getLockedSportSeatIds,
+  getSoldSportSeatIds,
+  sportShowId,
+} from "../services/sport-seats.service.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -156,6 +165,63 @@ export const getSportBookings = async (req, res) => {
     res.status(500).json({
       success: false,
       message: "Failed to fetch sports bookings",
+    });
+  }
+};
+
+// GET /sports/seats/:matchId - sold and held seats of one match.
+export const getSportSeatStatus = async (req, res) => {
+  try {
+    const { matchId } = req.params;
+    const sport = mongoose.isValidObjectId(matchId) ? await Sport.findById(matchId) : null;
+    if (!sport) {
+      return res.status(404).json({ message: "Sport match not found" });
+    }
+
+    const showId = sportShowId({
+      matchId: String(sport._id),
+      venueId: sport.venueId,
+      date: sport.date,
+      time: sport.time,
+    });
+    const sold = await getSoldSportSeatIds({ showId, matchId: String(sport._id) });
+    // userId only keeps the caller's own holds from showing as locked.
+    const locked = await getLockedSportSeatIds({
+      showId,
+      seatIds: allSportSeatIds(),
+      userId: req.query.userId,
+    });
+
+    res.json({
+      soldSeatIds: [...sold],
+      lockedSeatIds: locked.filter((seatId) => !sold.has(seatId)),
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: "Failed to load seats" });
+  }
+};
+
+// PATCH /cancel/:id - shared path with movies; anything that is not a sport booking passes on.
+export const cancelSportBooking = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return next();
+
+    const booking = await Booking.findOne({ _id: req.params.id, userId: req.user.id });
+    if (!booking) return next();
+
+    const { date, time } = resolveSchedule(booking);
+    return await cancelPaidBooking({
+      res,
+      Model: Booking,
+      booking,
+      startsAt: showStartsAtIST(date, time),
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(err.statusCode || 500).json({
+      success: false,
+      message: err.statusCode ? err.message : "Failed to cancel booking",
     });
   }
 };

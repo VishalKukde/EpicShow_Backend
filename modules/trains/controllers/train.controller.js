@@ -10,7 +10,6 @@ import { getRedisClient } from "../../../config/redis.js";
 
 const TRAINS_CACHE_PREFIX = "trains";
 const TRAINS_CACHE_TTL = 3600; // 1 hour
-const TRAIN_TAX_RATE = 0.18;
 const TRAIN_DAILY_SEAT_LIMIT = 10;
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -20,13 +19,6 @@ const seedPath = path.join(__dirname, "../data/trains.json");
 export const generatePNR = () => {
   const randomNumber = Math.floor(100000 + Math.random() * 900000);
   return `PNR${randomNumber}`;
-};
-
-const calculateTrainFare = (price, seatCount) => {
-  const baseAmount = Number(price || 0) * Number(seatCount || 0);
-  const taxAmount = Number((baseAmount * TRAIN_TAX_RATE).toFixed(2));
-  const totalPrice = Number((baseAmount + taxAmount).toFixed(2));
-  return { baseAmount, taxAmount, totalPrice };
 };
 
 const startOfUtcDay = (value) => {
@@ -63,12 +55,10 @@ const parseTrainDateTime = (dateValue, timeValue) => {
   if (meridiem === "PM" && hours < 12) hours += 12;
   if (meridiem === "AM" && hours === 12) hours = 0;
 
+  // Timetable times are IST (UTC+05:30), whatever timezone the server runs in.
   return new Date(
-    date.getUTCFullYear(),
-    date.getUTCMonth(),
-    date.getUTCDate(),
-    hours,
-    minutes
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), hours, minutes) -
+      330 * 60 * 1000
   );
 };
 
@@ -138,45 +128,6 @@ const withDatedAvailability = async (trains, journeyDate) => {
   });
 };
 
-const allocateTrainSeatsForBooking = async (booking) => {
-  const journeyDate = startOfUtcDay(booking.journeyDate);
-  let counter = await TrainSeatCount.findOne({ trainId: booking.trainId, journeyDate });
-
-  if (!counter) {
-    counter = await TrainSeatCount.create({
-      trainId: booking.trainId,
-      journeyDate,
-      capacity: TRAIN_DAILY_SEAT_LIMIT,
-      confirmedSeats: 0,
-      waitlistCount: 0,
-    });
-  }
-
-  const seatCount = booking.seats.length;
-  const availableSeats = Math.max(Number(counter.capacity || TRAIN_DAILY_SEAT_LIMIT) - Number(counter.confirmedSeats || 0), 0);
-  const confirmedSeatCount = Math.min(availableSeats, seatCount);
-  const waitlistSeatCount = seatCount - confirmedSeatCount;
-  const waitlistStart = Number(counter.waitlistCount || 0) + 1;
-  const waitlistNumbers = waitlistSeatCount > 0
-    ? Array.from({ length: waitlistSeatCount }, (_, index) => waitlistStart + index)
-    : [];
-
-  counter.confirmedSeats = Number(counter.confirmedSeats || 0) + confirmedSeatCount;
-  counter.waitlistCount = Number(counter.waitlistCount || 0) + waitlistSeatCount;
-  await counter.save();
-
-  return {
-    confirmedSeatCount,
-    waitlistNumbers,
-    seatStatus:
-      waitlistSeatCount === 0
-        ? "confirmed"
-        : confirmedSeatCount === 0
-          ? "waitlisted"
-          : "partial_waitlisted",
-  };
-};
-
 const normalizePassengerName = (value) =>
   String(value || "").trim().replace(/\s+/g, " ");
 
@@ -186,6 +137,8 @@ const toSavedPassengerResponse = (passenger) => ({
   age: passenger.age,
   gender: passenger.gender,
 });
+
+const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const loadSeedTrains = async () => {
   try {
@@ -242,7 +195,8 @@ export const getAllTrains = async (req, res) => {
     const trains = await Train.find({ isActive: true });
     res.json(await withDatedAvailability(trains, journeyDate));
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error(err);
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 };
 
@@ -260,7 +214,8 @@ export const getTrainById = async (req, res) => {
     const [withAvailability] = await withDatedAvailability([train], journeyDate);
     res.json(withAvailability);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error(err);
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 };
 
@@ -277,22 +232,23 @@ export const searchTrains = async (req, res) => {
     const query = { isActive: true };
 
     if (fromStation) {
-      query.fromStation = { $regex: fromStation, $options: "i" };
+      query.fromStation = { $regex: escapeRegex(fromStation), $options: "i" };
     }
 
     if (toStation) {
-      query.toStation = { $regex: toStation, $options: "i" };
+      query.toStation = { $regex: escapeRegex(toStation), $options: "i" };
     }
 
     if (trainType) {
-      query.trainType = trainType;
+      query.trainType = String(trainType);
     }
 
     const trains = await Train.find(query).sort({ price: 1 });
 
     res.json(await withDatedAvailability(trains, journeyDate));
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error(err);
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 };
 
@@ -313,14 +269,15 @@ export const getAvailableTrains = async (req, res) => {
     }
 
     const trains = await Train.find({
-      fromStation: { $regex: fromStation, $options: "i" },
-      toStation: { $regex: toStation, $options: "i" },
+      fromStation: { $regex: escapeRegex(fromStation), $options: "i" },
+      toStation: { $regex: escapeRegex(toStation), $options: "i" },
       isActive: true,
     }).sort({ departureTime: 1 });
 
     res.json(await withDatedAvailability(trains, journeyDate));
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error(err);
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 };
 
@@ -337,7 +294,8 @@ export const getSavedPassengers = async (req, res) => {
 
     res.json({ passengers: passengers.map(toSavedPassengerResponse) });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error(err);
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 };
 
@@ -380,97 +338,8 @@ export const savePassenger = async (req, res) => {
     if (err?.code === 11000) {
       return res.status(409).json({ message: "Passenger already saved" });
     }
-    res.status(500).json({ message: err.message });
-  }
-};
-
-// Book train
-export const bookTrain = async (req, res) => {
-  try {
-    const {
-      trainId,
-      seats,
-      passengerDetails,
-      paymentMethod,
-      transactionId,
-      journeyDate,
-    } = req.body;
-
-    // Validate request
-    if (!trainId || !seats || !passengerDetails) {
-      return res.status(400).json({ message: "Missing required fields" });
-    }
-
-    if (seats.length !== passengerDetails.length) {
-      return res.status(400).json({
-        message: "Number of seats must match number of passengers",
-      });
-    }
-
-    // Check if train exists
-    const train = await Train.findById(trainId);
-    if (!train) {
-      return res.status(404).json({ message: "Train not found" });
-    }
-
-    const selectedJourneyDate = normalizeFutureJourneyDate(journeyDate);
-    if (!selectedJourneyDate) {
-      return res.status(400).json({ message: "Journey date must be from tomorrow onward" });
-    }
-
-    const fare = calculateTrainFare(train.price, seats.length);
-
-    // Generate PNR
-    const pnr = generatePNR();
-
-    // Create booking
-    const booking = new TrainBooking({
-      trainId,
-      userId: req.user?.id || "guest", // Assuming auth middleware sets req.user
-      pnr,
-      seats,
-      passengerDetails,
-      baseAmount: fare.baseAmount,
-      taxAmount: fare.taxAmount,
-      totalPrice: fare.totalPrice,
-      journeyDate: selectedJourneyDate,
-      payment: {
-        transactionId,
-        amount: fare.totalPrice,
-        method: paymentMethod,
-        status: "success",
-      },
-    });
-
-    await booking.save();
-    const seatAllocation = await allocateTrainSeatsForBooking(booking);
-    booking.status = "confirmed";
-    booking.seatStatus = seatAllocation.seatStatus;
-    booking.confirmedSeatCount = seatAllocation.confirmedSeatCount;
-    booking.waitlistNumbers = seatAllocation.waitlistNumbers;
-    await booking.save();
-
-    // Invalidate cache
-    try {
-      const redis = await getRedisClient();
-      await redis.del(`${TRAINS_CACHE_PREFIX}:*`);
-    } catch (err) {
-      console.error("Cache invalidation failed:", err);
-    }
-
-    res.status(201).json({
-      message: "Booking confirmed",
-      booking: {
-        pnr: booking.pnr,
-        bookingId: booking._id,
-        totalPrice: booking.totalPrice,
-        status: booking.status,
-        seatStatus: booking.seatStatus,
-        waitlistNumbers: booking.waitlistNumbers,
-      },
-    });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error(err);
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 };
 
@@ -489,7 +358,8 @@ export const getUserBookings = async (req, res) => {
 
     res.json(bookings);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error(err);
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 };
 
@@ -565,12 +435,20 @@ export const getProfileTrainBookings = async (req, res) => {
 // Get booking by PNR
 export const getBookingByPNR = async (req, res) => {
   try {
-    const { pnr } = req.params;
+    const pnr = String(req.params.pnr || "").trim().toUpperCase();
+    const query = { pnr };
+    if (req.user.role !== "admin") {
+      query.userId = req.user.id;
+    }
 
-    const booking = await TrainBooking.findOne({ pnr }).populate(
-      "trainId",
-      "trainName trainNumber fromStation toStation departureTime arrivalTime"
-    );
+    // Someone else's PNR answers the same as an unknown one.
+    const booking = await TrainBooking.findOne(query)
+      .select("-payment.signature")
+      .populate(
+        "trainId",
+        "trainName trainNumber fromStation toStation departureTime arrivalTime"
+      );
+
 
     if (!booking) {
       return res.status(404).json({ message: "Booking not found" });
@@ -578,7 +456,8 @@ export const getBookingByPNR = async (req, res) => {
 
     res.json(booking);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error(err);
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 };
 
@@ -650,7 +529,8 @@ export const getTrainBooking = async (req, res) => {
       payment,
     });
   } catch (err) {
-    return res.status(500).json({ message: err.message || "Failed to fetch train booking" });
+    console.error(err);
+    return res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 };
 
@@ -685,6 +565,7 @@ export const cancelBooking = async (req, res) => {
 
     const refundAmount = Number((Number(booking.totalPrice || 0) * 0.75).toFixed(2));
 
+    const wasConfirmed = booking.status === "confirmed";
     booking.status = "cancelled";
     booking.cancellationDetails = {
       cancelledAt: new Date(),
@@ -694,10 +575,20 @@ export const cancelBooking = async (req, res) => {
 
     await booking.save();
     await restoreTrainSeatCounter(booking);
+    // An unpaid booking was never confirmed, so there is nothing to announce.
+    if (wasConfirmed) {
+      emitAppEvent("booking:cancelled", {
+        userId: String(booking.userId),
+        bookingId: String(booking._id),
+        category: "train",
+      });
+    }
 
     if (booking.payment?.transactionId) {
+      // A payment that was already refunded is never reopened: the filter skips it
+      // and the unique paymentId rejects the upsert.
       await Payment.findOneAndUpdate(
-        { bookingId: booking._id },
+        { paymentId: booking.payment.transactionId, status: { $ne: "refunded" } },
         {
           $set: {
             ...getTrainPaymentMeta(train),
@@ -712,7 +603,9 @@ export const cancelBooking = async (req, res) => {
           },
         },
         { upsert: true, new: true, setDefaultsOnInsert: true }
-      );
+      ).catch((error) => {
+        if (error?.code !== 11000) throw error;
+      });
     }
 
     res.json({
@@ -721,7 +614,8 @@ export const cancelBooking = async (req, res) => {
       booking,
     });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error(err);
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 };
 
@@ -789,7 +683,8 @@ export const deleteTrain = async (req, res) => {
 
     res.json({ message: "Train deleted successfully" });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error(err);
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 };
 
@@ -811,6 +706,7 @@ export const getTrainStats = async (req, res) => {
       totalRevenue: totalRevenue[0]?.total || 0,
     });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error(err);
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 };

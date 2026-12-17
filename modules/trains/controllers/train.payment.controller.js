@@ -1,4 +1,3 @@
-import crypto from "crypto";
 import mongoose from "mongoose";
 import { razorpay } from "../../../config/razorpay.js";
 import Payment from "../../movies/models/Payment.js";
@@ -8,19 +7,31 @@ import Train from "../models/Train.js";
 import TrainBooking from "../models/TrainBooking.js";
 import TrainSeatCount from "../models/TrainSeatCount.js";
 import { generatePNR } from "./train.controller.js";
+import { recordPaymentOrder } from "../../../utils/paymentOrder.js";
+import { emitAppEvent } from "../../../utils/appEvents.js";
+import {
+  completeCapturedPayment,
+  createHttpError,
+  fetchPaymentDetails,
+} from "../../sports/services/booking-payment.service.js";
+
 
 const TRAIN_TAX_RATE = 0.18;
 const TRAIN_DAILY_SEAT_LIMIT = 10;
 
-const getUserId = (req) => req.user?.id || req.user?._id || req.body.userId;
+const getUserId = (req) => req.user?.id;
 
+// Seats are allotted by the server when payment succeeds; until then they are placeholders.
 const normalizePassengers = (passengers = []) =>
-  passengers.map((passenger) => ({
+  passengers.map((passenger, index) => ({
     name: passenger.name,
     age: Number(passenger.age),
     gender: passenger.gender,
-    seatNumber: passenger.seatNumber,
+    seatNumber: `TBA${index + 1}`,
   }));
+
+const toBookingMethod = (method, fallback) =>
+  ["card", "upi", "wallet", "netbanking"].includes(method) ? method : fallback || "card";
 
 const calculateTrainFare = (price, seatCount) => {
   const baseAmount = Number(price || 0) * Number(seatCount || 0);
@@ -63,35 +74,57 @@ const getSeatAvailability = async (trainId, journeyDate, session = null) => {
 const allocateTrainSeatsForBooking = async ({ booking, session }) => {
   const seatCount = booking.seats.length;
   const journeyDate = startOfUtcDay(booking.journeyDate);
-  let counter = await TrainSeatCount.findOne({ trainId: booking.trainId, journeyDate }).session(session);
+  // Writing the counter first makes concurrent allocations for this train and date
+  // conflict, so two bookings cannot pick the same seat.
+  const counter = await TrainSeatCount.findOneAndUpdate(
+    { trainId: booking.trainId, journeyDate },
+    {
+      $set: { updatedAt: new Date() },
+      $setOnInsert: {
+        capacity: TRAIN_DAILY_SEAT_LIMIT,
+        confirmedSeats: 0,
+        waitlistCount: 0,
+      },
+    },
+    { upsert: true, new: true, session }
+  );
 
-  if (!counter) {
-    try {
-      [counter] = await TrainSeatCount.create(
-        [
-          {
-            trainId: booking.trainId,
-            journeyDate,
-            capacity: TRAIN_DAILY_SEAT_LIMIT,
-            confirmedSeats: 0,
-            waitlistCount: 0,
-          },
-        ],
-        { session }
-      );
-    } catch (err) {
-      if (err?.code !== 11000) throw err;
-      counter = await TrainSeatCount.findOne({ trainId: booking.trainId, journeyDate }).session(session);
-    }
-  }
+  const capacity = Number(counter.capacity || TRAIN_DAILY_SEAT_LIMIT);
+  const others = await TrainBooking.find({
+    _id: { $ne: booking._id },
+    trainId: booking.trainId,
+    journeyDate,
+    status: "confirmed",
+  })
+    .select("seats")
+    .session(session)
+    .lean();
+  const taken = new Set(others.flatMap((other) => other.seats || []));
+  const freeSeats = Array.from(
+    { length: capacity },
+    (_, index) => `T${String(index + 1).padStart(3, "0")}`
+  ).filter((seat) => !taken.has(seat));
 
-  const availableSeats = Math.max(Number(counter.capacity || TRAIN_DAILY_SEAT_LIMIT) - Number(counter.confirmedSeats || 0), 0);
-  const confirmedSeatCount = Math.min(availableSeats, seatCount);
+  const confirmedSeatCount = Math.min(
+    Math.max(capacity - Number(counter.confirmedSeats || 0), 0),
+    freeSeats.length,
+    seatCount
+  );
   const waitlistSeatCount = seatCount - confirmedSeatCount;
   const waitlistStart = Number(counter.waitlistCount || 0) + 1;
-  const waitlistNumbers = waitlistSeatCount > 0
-    ? Array.from({ length: waitlistSeatCount }, (_, index) => waitlistStart + index)
-    : [];
+  const waitlistNumbers = Array.from(
+    { length: waitlistSeatCount },
+    (_, index) => waitlistStart + index
+  );
+
+  const assigned = [
+    ...freeSeats.slice(0, confirmedSeatCount),
+    ...waitlistNumbers.map((number) => `WL${number}`),
+  ];
+  booking.seats = assigned;
+  booking.passengerDetails.forEach((passenger, index) => {
+    passenger.seatNumber = assigned[index];
+  });
 
   counter.confirmedSeats = Number(counter.confirmedSeats || 0) + confirmedSeatCount;
   counter.waitlistCount = Number(counter.waitlistCount || 0) + waitlistSeatCount;
@@ -106,8 +139,6 @@ const allocateTrainSeatsForBooking = async ({ booking, session }) => {
         : confirmedSeatCount === 0
           ? "waitlisted"
           : "partial_waitlisted",
-    availableSeats: Math.max(Number(counter.capacity || TRAIN_DAILY_SEAT_LIMIT) - Number(counter.confirmedSeats || 0), 0),
-    waitlistCount: Number(counter.waitlistCount || 0),
   };
 };
 
@@ -129,15 +160,20 @@ const getTrainPaymentMeta = (train) => {
 
 const markTrainBookingPaymentFailed = async ({
   bookingId,
+  userId,
   orderId = null,
   paymentId = null,
   signature = "failed",
   method = "upi",
   session = null,
 }) => {
-  if (!bookingId) return null;
+  if (!mongoose.isValidObjectId(bookingId) || !userId) return null;
 
-  const booking = await TrainBooking.findById(bookingId).session(session);
+  const booking = await TrainBooking.findOne({
+    _id: bookingId,
+    userId,
+    status: "pending",
+  }).session(session);
   if (!booking) return null;
 
   const failedPaymentId = paymentId || `train_failed_${booking._id}_${Date.now()}`;
@@ -241,7 +277,10 @@ export const createTrainOrder = async (req, res) => {
     }
 
     const normalizedPassengers = normalizePassengers(passengerDetails);
-    if (normalizedPassengers.length !== seats.length) {
+    if (
+      normalizedPassengers.length !== seats.length ||
+      normalizedPassengers.length > TRAIN_DAILY_SEAT_LIMIT
+    ) {
       await session.abortTransaction();
       return res.status(400).json({
         message: "Passenger details must match selected seats",
@@ -260,7 +299,7 @@ export const createTrainOrder = async (req, res) => {
       return res.status(404).json({ message: "Train not found" });
     }
 
-    const fare = calculateTrainFare(train.price, seats.length);
+    const fare = calculateTrainFare(train.price, normalizedPassengers.length);
     const amount = fare.finalAmount;
 
     const [booking] = await TrainBooking.create(
@@ -269,7 +308,7 @@ export const createTrainOrder = async (req, res) => {
           trainId,
           userId,
           pnr: generatePNR(),
-          seats,
+          seats: normalizedPassengers.map((passenger) => passenger.seatNumber),
           passengerDetails: normalizedPassengers,
           baseAmount: fare.baseAmount,
           taxAmount: fare.taxAmount,
@@ -288,10 +327,19 @@ export const createTrainOrder = async (req, res) => {
       { session }
     );
 
+    const amountPaise = Math.round(amount * 100);
     const order = await razorpay.orders.create({
-      amount: Math.round(amount * 100),
+      amount: amountPaise,
       currency: "INR",
       receipt: booking._id.toString(),
+    });
+
+    await recordPaymentOrder({
+      orderId: order.id,
+      userId,
+      purpose: "train",
+      refId: booking._id,
+      amountPaise,
     });
 
     booking.razorpayOrderId = order.id;
@@ -320,110 +368,118 @@ export const createTrainOrder = async (req, res) => {
 };
 
 export const verifyTrainPayment = async (req, res) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
+  const userId = getUserId(req);
+  const {
+    bookingId,
+    razorpay_order_id,
+    razorpay_payment_id,
+    razorpay_signature,
+  } = req.body;
 
   try {
-    const {
-      bookingId,
-      razorpay_order_id,
-      razorpay_payment_id,
-      razorpay_signature,
-    } = req.body;
-
-    const expectedSign = crypto
-      .createHmac("sha256", process.env.RAZORPAY_SECRET)
-      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-      .digest("hex");
-
-    if (expectedSign !== razorpay_signature) {
-      await markTrainBookingPaymentFailed({
-        bookingId,
-        orderId: razorpay_order_id,
-        paymentId: razorpay_payment_id,
-        signature: razorpay_signature || "invalid_signature",
-        session,
-      });
-      await session.commitTransaction();
-      return res.status(400).json({ message: "Invalid payment signature" });
+    if (!mongoose.isValidObjectId(bookingId)) {
+      return res.status(400).json({ message: "Missing booking details" });
     }
 
-    const booking = await TrainBooking.findById(bookingId).session(session);
-    if (!booking) {
-      await session.abortTransaction();
+    const existing = await TrainBooking.findOne({ _id: bookingId, userId });
+    if (!existing) {
       return res.status(404).json({ message: "Booking not found" });
     }
 
-    if (booking.status === "confirmed") {
-      await session.commitTransaction();
-      return res.json({ success: true, bookingId: booking._id, pnr: booking.pnr });
+    if (
+      existing.status === "confirmed" &&
+      existing.payment?.transactionId === razorpay_payment_id
+    ) {
+      return res.json({ success: true, bookingId: existing._id, pnr: existing.pnr });
     }
 
-    const train = await Train.findById(booking.trainId)
-      .select("trainName trainNumber fromStation toStation")
-      .session(session);
-    const seatAllocation = await allocateTrainSeatsForBooking({ booking, session });
-
-    const paymentDetails = await razorpay.payments.fetch(razorpay_payment_id);
-    const paymentMeta = getTrainPaymentMeta(train);
-
-    booking.status = "confirmed";
-    booking.seatStatus = seatAllocation.seatStatus;
-    booking.confirmedSeatCount = seatAllocation.confirmedSeatCount;
-    booking.waitlistNumbers = seatAllocation.waitlistNumbers;
-    booking.payment = {
-      transactionId: razorpay_payment_id,
-      amount: booking.totalPrice,
-      method: paymentDetails.method || booking.payment.method || "upi",
-      status: "success",
+    const result = await completeCapturedPayment({
       orderId: razorpay_order_id,
+      paymentId: razorpay_payment_id,
       signature: razorpay_signature,
-      currency: paymentDetails.currency || "INR",
-    };
-    await booking.save({ session });
+      userId,
+      purpose: "train",
+      bookingId,
+      complete: async (session) => {
+        const booking = await TrainBooking.findOne({ _id: bookingId, userId }).session(session);
+        if (!booking || booking.status !== "pending") {
+          throw createHttpError("Booking is not payable", 400);
+        }
 
-    await Payment.create(
-      [
-        {
-          bookingId: booking._id,
-          ...paymentMeta,
-          orderId: razorpay_order_id,
-          paymentId: razorpay_payment_id,
-          signature: razorpay_signature,
-          method: paymentDetails.method,
+        const train = await Train.findById(booking.trainId)
+          .select("trainName trainNumber fromStation toStation")
+          .session(session);
+        const seatAllocation = await allocateTrainSeatsForBooking({ booking, session });
+        const paymentDetails = await fetchPaymentDetails(razorpay_payment_id);
+
+        booking.status = "confirmed";
+        booking.seatStatus = seatAllocation.seatStatus;
+        booking.confirmedSeatCount = seatAllocation.confirmedSeatCount;
+        booking.waitlistNumbers = seatAllocation.waitlistNumbers;
+        booking.payment = {
+          transactionId: razorpay_payment_id,
           amount: booking.totalPrice,
-          currency: paymentDetails.currency || "INR",
+          method: toBookingMethod(paymentDetails.method, booking.payment?.method),
           status: "success",
-        },
-      ],
-      { session }
-    );
+          orderId: razorpay_order_id,
+          signature: razorpay_signature,
+          currency: paymentDetails.currency || "INR",
+        };
+        await booking.save({ session });
 
-    await session.commitTransaction();
+        await Payment.create(
+          [
+            {
+              bookingId: booking._id,
+              ...getTrainPaymentMeta(train),
+              orderId: razorpay_order_id,
+              paymentId: razorpay_payment_id,
+              signature: razorpay_signature,
+              method: paymentDetails.method,
+              amount: booking.totalPrice,
+              currency: paymentDetails.currency || "INR",
+              status: "success",
+            },
+          ],
+          { session }
+        );
 
-    res.json({
-      success: true,
-      bookingId: booking._id,
-      pnr: booking.pnr,
-      seatStatus: booking.seatStatus,
-      waitlistNumbers: booking.waitlistNumbers,
+        return {
+          success: true,
+          bookingId: booking._id,
+          pnr: booking.pnr,
+          seatStatus: booking.seatStatus,
+          waitlistNumbers: booking.waitlistNumbers,
+        };
+      },
+      failBooking: async (session) => {
+        const booking = await TrainBooking.findOne({ _id: bookingId, userId }).session(session);
+        if (!booking) return {};
+
+        if (booking.status === "pending") {
+          booking.status = "failed";
+          booking.payment.status = "failed";
+          await booking.save({ session });
+        }
+
+        const train = await Train.findById(booking.trainId)
+          .select("trainName trainNumber fromStation toStation")
+          .session(session);
+        return getTrainPaymentMeta(train);
+      },
     });
+
+    emitAppEvent("booking:confirmed", {
+      userId: String(userId),
+      bookingId: String(bookingId),
+      category: "train",
+    });
+    res.json(result);
   } catch (err) {
-    await session.abortTransaction();
-    try {
-      await markTrainBookingPaymentFailed({
-        bookingId: req.body?.bookingId,
-        orderId: req.body?.razorpay_order_id,
-        paymentId: req.body?.razorpay_payment_id,
-        signature: req.body?.razorpay_signature || "verification_error",
-      });
-    } catch (markErr) {
-      console.error("Failed to mark train payment as failed:", markErr);
-    }
     console.error(err);
-    res.status(500).json({ message: "Train payment verification failed" });
-  } finally {
-    session.endSession();
+    res.status(err.statusCode || 500).json({
+      message: err.statusCode ? err.message : "Train payment verification failed",
+    });
   }
 };
 
@@ -439,6 +495,7 @@ export const markTrainPaymentFailed = async (req, res) => {
 
     const booking = await markTrainBookingPaymentFailed({
       bookingId,
+      userId: getUserId(req),
       orderId: razorpay_order_id,
       paymentId: razorpay_payment_id,
       signature: razorpay_signature || "failed",
@@ -458,130 +515,134 @@ export const markTrainPaymentFailed = async (req, res) => {
 
 export const payTrainWithWallet = async (req, res) => {
   const session = await mongoose.startSession();
-  session.startTransaction();
 
   try {
     const userId = getUserId(req);
     const { bookingId } = req.body;
 
-    if (!userId || !bookingId) {
-      await session.abortTransaction();
+    if (!userId || !mongoose.isValidObjectId(bookingId)) {
       return res.status(400).json({ message: "Missing booking details" });
     }
 
-    const booking = await TrainBooking.findOne({ _id: bookingId, userId }).session(session);
-    if (!booking) {
-      await session.abortTransaction();
-      return res.status(404).json({ message: "Booking not found" });
-    }
+    let result;
+    let confirmedNow = false;
+    await session.withTransaction(async () => {
+      confirmedNow = false;
+      const booking = await TrainBooking.findOne({ _id: bookingId, userId }).session(session);
+      if (!booking) {
+        throw createHttpError("Booking not found", 404);
+      }
 
-    if (booking.status === "confirmed") {
-      await session.commitTransaction();
-      return res.json({ success: true, bookingId: booking._id, pnr: booking.pnr });
-    }
+      if (booking.status === "confirmed") {
+        result = { success: true, bookingId: booking._id, pnr: booking.pnr };
+        return;
+      }
 
-    if (booking.status !== "pending") {
-      await session.abortTransaction();
-      return res.status(400).json({ message: "Booking is not payable" });
-    }
+      if (booking.status !== "pending") {
+        throw createHttpError("Booking is not payable", 400);
+      }
 
-    const amount = Number(booking.totalPrice || 0);
-    const user = await User.findById(userId).session(session);
-    if (!user) {
-      await session.abortTransaction();
-      return res.status(404).json({ message: "User not found" });
-    }
+      const amount = Number(booking.totalPrice || 0);
+      const user = await User.findById(userId).session(session);
+      if (!user) {
+        throw createHttpError("User not found", 404);
+      }
 
-    const balanceBefore = Number(user.walletBalance || 0);
-    if (balanceBefore < amount) {
-      await session.abortTransaction();
-      return res.status(400).json({ message: "Insufficient wallet balance" });
-    }
+      const balanceBefore = Number(user.walletBalance || 0);
+      if (balanceBefore < amount) {
+        throw createHttpError("Insufficient wallet balance", 400);
+      }
 
-    const train = await Train.findById(booking.trainId)
-      .select("trainName trainNumber fromStation toStation")
-      .session(session);
-    const seatAllocation = await allocateTrainSeatsForBooking({ booking, session });
+      const seatAllocation = await allocateTrainSeatsForBooking({ booking, session });
 
-    const updatedUser = await User.findOneAndUpdate(
-      { _id: userId, walletBalance: { $gte: amount } },
-      { $inc: { walletBalance: -amount } },
-      { new: true, session }
-    );
+      const updatedUser = await User.findOneAndUpdate(
+        { _id: userId, walletBalance: { $gte: amount } },
+        { $inc: { walletBalance: -amount } },
+        { new: true, session }
+      );
 
-    if (!updatedUser) {
-      await session.abortTransaction();
-      return res.status(409).json({ message: "Unable to deduct wallet balance" });
-    }
+      if (!updatedUser) {
+        throw createHttpError("Unable to deduct wallet balance", 409);
+      }
 
-    const balanceAfter = Number(updatedUser.walletBalance || 0);
-    const paymentId = `train_wallet_${booking._id}_${Date.now()}`;
+      const balanceAfter = Number(updatedUser.walletBalance || 0);
+      const paymentId = `train_wallet_${booking._id}_${Date.now()}`;
 
-    booking.status = "confirmed";
-    booking.seatStatus = seatAllocation.seatStatus;
-    booking.confirmedSeatCount = seatAllocation.confirmedSeatCount;
-    booking.waitlistNumbers = seatAllocation.waitlistNumbers;
-    booking.payment = {
-      transactionId: paymentId,
-      amount,
-      method: "wallet",
-      status: "success",
-      orderId: `wallet_order_${booking._id}`,
-      signature: "wallet",
-      currency: "INR",
-    };
-    await booking.save({ session });
+      booking.status = "confirmed";
+      booking.seatStatus = seatAllocation.seatStatus;
+      booking.confirmedSeatCount = seatAllocation.confirmedSeatCount;
+      booking.waitlistNumbers = seatAllocation.waitlistNumbers;
+      booking.payment = {
+        transactionId: paymentId,
+        amount,
+        method: "wallet",
+        status: "success",
+        orderId: `wallet_order_${booking._id}`,
+        signature: "wallet",
+        currency: "INR",
+      };
+      await booking.save({ session });
 
-    const [payment] = await Payment.create(
-      [
-        {
-          bookingId: booking._id,
-          orderId: `wallet_order_${booking._id}`,
-          paymentId,
-          signature: "wallet",
-          method: "wallet",
-          amount,
-          currency: "INR",
-          status: "success",
-        },
-      ],
-      { session }
-    );
-
-    if (amount > 0) {
-      await WalletTransaction.create(
+      const [payment] = await Payment.create(
         [
           {
-            user: userId,
-            type: "debit",
-            source: "booking_payment",
+            bookingId: booking._id,
+            orderId: `wallet_order_${booking._id}`,
+            paymentId,
+            signature: "wallet",
+            method: "wallet",
             amount,
-            balanceBefore,
-            balanceAfter,
+            currency: "INR",
             status: "success",
-            note: `Train booking payment (${booking._id})`,
-            booking: booking._id,
-            payment: payment._id,
           },
         ],
         { session }
       );
-    }
 
-    await session.commitTransaction();
+      if (amount > 0) {
+        await WalletTransaction.create(
+          [
+            {
+              user: userId,
+              type: "debit",
+              source: "booking_payment",
+              amount,
+              balanceBefore,
+              balanceAfter,
+              status: "success",
+              note: `Train booking payment (${booking._id})`,
+              booking: booking._id,
+              payment: payment._id,
+            },
+          ],
+          { session }
+        );
+      }
 
-    res.json({
-      success: true,
-      bookingId: booking._id,
-      pnr: booking.pnr,
-      seatStatus: booking.seatStatus,
-      waitlistNumbers: booking.waitlistNumbers,
-      walletBalance: balanceAfter,
+      result = {
+        success: true,
+        bookingId: booking._id,
+        pnr: booking.pnr,
+        seatStatus: booking.seatStatus,
+        waitlistNumbers: booking.waitlistNumbers,
+        walletBalance: balanceAfter,
+      };
+      confirmedNow = true;
     });
+
+    if (confirmedNow) {
+      emitAppEvent("booking:confirmed", {
+        userId: String(userId),
+        bookingId: String(bookingId),
+        category: "train",
+      });
+    }
+    res.json(result);
   } catch (err) {
-    await session.abortTransaction();
     console.error(err);
-    res.status(500).json({ message: "Train wallet payment failed" });
+    res.status(err.statusCode || 500).json({
+      message: err.statusCode ? err.message : "Train wallet payment failed",
+    });
   } finally {
     session.endSession();
   }

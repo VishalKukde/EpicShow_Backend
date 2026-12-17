@@ -10,7 +10,7 @@ const rewardTransactionSchema = new mongoose.Schema(
     },
     type: {
       type: String,
-      enum: ["redeem", "earn"],
+      enum: ["redeem", "earn", "reversal"],
       required: true,
     },
     points: {

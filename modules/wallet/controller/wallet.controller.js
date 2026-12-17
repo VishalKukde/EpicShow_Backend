@@ -1,8 +1,8 @@
-import crypto from "crypto";
-import Payment from "../../movies/models/Payment.js";
+import mongoose from "mongoose";
 import User from "../../user/model/User.js";
 import { WalletTransaction } from "../model/WalletTransaction.js";
 import { razorpay } from "../../../config/razorpay.js";
+import { consumePaymentOrder, recordPaymentOrder } from "../../../utils/paymentOrder.js";
 
 const MIN_TOPUP = 1;
 const MAX_TOPUP = 5000;
@@ -69,6 +69,13 @@ export const createWalletOrder = async (req, res) => {
       },
     });
 
+    await recordPaymentOrder({
+      orderId: order.id,
+      userId: req.user.id,
+      purpose: "wallet",
+      amountPaise: amountInPaise,
+    });
+
     res.json({
       orderId: order.id,
       amount,
@@ -82,6 +89,8 @@ export const createWalletOrder = async (req, res) => {
 };
 
 export const verifyWalletPayment = async (req, res) => {
+  let session;
+
   try {
     const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
 
@@ -89,87 +98,93 @@ export const verifyWalletPayment = async (req, res) => {
       return res.status(400).json({ message: "Missing payment details" });
     }
 
-    const generatedSignature = crypto
-      .createHmac("sha256", process.env.RAZORPAY_SECRET)
-      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-      .digest("hex");
+    session = await mongoose.startSession();
+    let result;
 
-    if (generatedSignature !== razorpay_signature) {
-      return res.status(400).json({ message: "Invalid payment signature" });
-    }
-
-    const payment = await razorpay.payments.fetch(razorpay_payment_id);
-    const creditedAmount = Number((payment.amount / 100).toFixed(2));
-    const bonusAmount = calculateRewardBonus(creditedAmount);
-    const totalCreditedAmount = Number((creditedAmount + bonusAmount).toFixed(2));
-
-    if (creditedAmount < MIN_TOPUP || creditedAmount > MAX_TOPUP) {
-      return res.status(400).json({ message: "Amount outside wallet limits" });
-    }
-
-    const maxAllowedBalance = Number((MAX_TOPUP - totalCreditedAmount).toFixed(2));
-
-    const user = await User.findOneAndUpdate(
-      {
-        _id: req.user.id,
-        walletBalance: { $lte: maxAllowedBalance },
-      },
-      { $inc: { walletBalance: totalCreditedAmount } },
-      { new: true }
-    );
-
-    if (!user) {
-      const existingUser = await User.findById(req.user.id).select("_id");
-      if (!existingUser) {
-        return res.status(404).json({ message: "User not found" });
-      }
-      return res
-        .status(400)
-        .json({ message: "Wallet limit exceeded. Max wallet amount is 5000.00" });
-    }
-
-    const balanceAfter = Number(user.walletBalance.toFixed(2));
-    const balanceBefore = Number((balanceAfter - totalCreditedAmount).toFixed(2));
-    const topupBalanceAfter = Number((balanceBefore + creditedAmount).toFixed(2));
-
-    const transactionDocs = [
-      {
-        user: req.user.id,
-        type: "credit",
-        source: "topup",
-        amount: creditedAmount,
-        balanceBefore,
-        balanceAfter: topupBalanceAfter,
-        status: "success",
-        note: `Wallet top-up via Razorpay (${razorpay_payment_id})`,
-      },
-    ];
-
-    if (bonusAmount > 0) {
-      transactionDocs.push({
-        user: req.user.id,
-        type: "credit",
-        source: "reward_bonus",
-        amount: bonusAmount,
-        balanceBefore: topupBalanceAfter,
-        balanceAfter,
-        status: "success",
-        note: "Reward booster bonus (5%)",
+    await session.withTransaction(async () => {
+      // One credit per order: consuming it rejects replays and other purposes.
+      const order = await consumePaymentOrder({
+        orderId: razorpay_order_id,
+        paymentId: razorpay_payment_id,
+        signature: razorpay_signature,
+        userId: req.user.id,
+        purpose: "wallet",
+        session,
       });
-    }
 
-    await WalletTransaction.create(transactionDocs);
+      const creditedAmount = Number((order.amountPaise / 100).toFixed(2));
+      let bonusAmount = calculateRewardBonus(creditedAmount);
 
-    return res.json({
-      message: "Wallet credited successfully",
-      walletBalance: balanceAfter,
-      creditedAmount,
-      bonusAmount,
-      totalCreditedAmount,
+      const existingUser = await User.findById(req.user.id)
+        .select("walletBalance")
+        .session(session);
+
+      if (!existingUser) {
+        throw Object.assign(new Error("User not found"), { statusCode: 404 });
+      }
+
+      // The money is already paid, so it is always credited. Only the bonus is
+      // dropped when the wallet would end up over its limit.
+      if ((existingUser.walletBalance ?? 0) + creditedAmount + bonusAmount > MAX_TOPUP) {
+        bonusAmount = 0;
+      }
+
+      const totalCreditedAmount = Number((creditedAmount + bonusAmount).toFixed(2));
+      const user = await User.findByIdAndUpdate(
+        req.user.id,
+        { $inc: { walletBalance: totalCreditedAmount } },
+        { new: true, session }
+      );
+
+      const balanceAfter = Number(user.walletBalance.toFixed(2));
+      const balanceBefore = Number((balanceAfter - totalCreditedAmount).toFixed(2));
+      const topupBalanceAfter = Number((balanceBefore + creditedAmount).toFixed(2));
+
+      const transactionDocs = [
+        {
+          user: req.user.id,
+          type: "credit",
+          source: "topup",
+          amount: creditedAmount,
+          balanceBefore,
+          balanceAfter: topupBalanceAfter,
+          status: "success",
+          note: `Wallet top-up via Razorpay (${razorpay_payment_id})`,
+        },
+      ];
+
+      if (bonusAmount >= 1) {
+        transactionDocs.push({
+          user: req.user.id,
+          type: "credit",
+          source: "reward_bonus",
+          amount: bonusAmount,
+          balanceBefore: topupBalanceAfter,
+          balanceAfter,
+          status: "success",
+          note: "Reward booster bonus (5%)",
+        });
+      }
+
+      await WalletTransaction.create(transactionDocs, { session, ordered: true });
+
+      result = {
+        message: "Wallet credited successfully",
+        walletBalance: balanceAfter,
+        creditedAmount,
+        bonusAmount,
+        totalCreditedAmount,
+      };
     });
+
+    return res.json(result);
   } catch (err) {
     console.error("verifyWalletPayment error:", err);
-    res.status(500).json({ message: "Payment verification failed" });
+    res.status(err.statusCode || 500).json({
+      message: err.statusCode ? err.message : "Payment verification failed",
+    });
+  } finally {
+    await session?.endSession();
   }
 };
 

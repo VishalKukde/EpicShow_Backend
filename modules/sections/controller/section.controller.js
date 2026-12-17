@@ -2,6 +2,8 @@ import SectionSetting from "../model/SectionSetting.js";
 import {
   SECTION_KEYS,
   SECTION_LABELS,
+  HERO_STYLES,
+  resolveHeroStyle,
   getSectionList,
   invalidateSectionCache,
 } from "../service/section.service.js";
@@ -20,6 +22,7 @@ export const getPublicSections = async (req, res) => {
         label: SECTION_LABELS[key],
         bookingEnabled: true,
         message: "",
+        heroStyle: resolveHeroStyle(key, ""),
         updatedAt: null,
       })),
     });
@@ -59,6 +62,13 @@ export const updateSection = async (req, res) => {
       update.message = req.body.message.trim().slice(0, 300);
     }
 
+    if (req.body?.heroStyle !== undefined) {
+      if (!HERO_STYLES[key]?.includes(req.body.heroStyle)) {
+        return res.status(400).json({ message: "Unknown hero style for this section" });
+      }
+      update.heroStyle = req.body.heroStyle;
+    }
+
     const doc = await SectionSetting.findOneAndUpdate(
       { key },
       { $set: update, $setOnInsert: { key } },
@@ -74,6 +84,7 @@ export const updateSection = async (req, res) => {
         label: SECTION_LABELS[doc.key],
         bookingEnabled: doc.bookingEnabled !== false,
         message: doc.message || "",
+        heroStyle: resolveHeroStyle(doc.key, doc.heroStyle),
         updatedAt: doc.updatedAt || null,
       },
     });

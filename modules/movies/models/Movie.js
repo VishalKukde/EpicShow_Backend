@@ -23,6 +23,16 @@ const movieSchema = new Schema(
       required: true
     },
 
+    // Wide (landscape) artwork used by the home hero
+    backdropUrl: {
+      type: String
+    },
+
+    // YouTube watch URL, validated on create
+    trailerUrl: {
+      type: String
+    },
+
     language: {
       type: String,
       required: true,

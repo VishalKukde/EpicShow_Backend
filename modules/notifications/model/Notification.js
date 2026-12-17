@@ -10,7 +10,7 @@ const notificationSchema = new mongoose.Schema(
     },
     type: {
       type: String,
-      enum: ["wallet_refund", "admin_broadcast", "broadcast", "support_chat"],
+      enum: ["wallet_refund", "admin_broadcast", "broadcast", "support_chat", "show_reminder", "seat_alert", "release_alert"],
       required: true,
       index: true,
     },

@@ -1,10 +1,10 @@
-import crypto from "crypto";
 import mongoose from "mongoose";
 import ExcelJS from "exceljs";
 import fs from "fs/promises";
 import path from "path";
 import { fileURLToPath } from "url";
 import Seat from "../models/Seat.js";
+import { effectiveLayout } from "../utils/seat-layout.utils.js";
 import Booking from "../models/Booking.js";
 import Payment from "../models/Payment.js";
 import User from "../../user/model/User.js";
@@ -12,6 +12,11 @@ import RewardTransaction from "../../wallet/model/RewardTransaction.js";
 import ExportLog from "../models/ExportLog.js";
 import { WalletTransaction } from "../../wallet/model/WalletTransaction.js";
 import { razorpay } from "../../../config/razorpay.js";
+import Movie from "../models/Movie.js";
+import Subscription from "../../subscription/model/Subscription.js";
+import { creditRefundToWallet } from "../../wallet/service/wallet-refund.service.js";
+import { consumePaymentOrder, recordPaymentOrder } from "../../../utils/paymentOrder.js";
+import { emitAppEvent } from "../../../utils/appEvents.js";
 import {
   markCollectedCouponUsed,
   resolveCouponApplication,
@@ -28,7 +33,15 @@ import {
   withPaymentIdempotency,
 } from "../services/booking-finalization.service.js";
 import { assertSeatLocksOwnedByUser } from "../services/seat-lock.service.js";
-import { buildShowId, getSeatPrice, normalizeString, toIdString } from "../utils/show.utils.js";
+import {
+  buildShowId,
+  normalizeItemId,
+  normalizeShowDate,
+  normalizeShowSlot,
+  normalizeString,
+  normalizeVenueId,
+  toIdString,
+} from "../utils/show.utils.js";
 
 const MIN_REWARD_POINTS_TO_ELIGIBLE = 150;
 const REWARD_REDEEM_POINTS = 100;
@@ -87,32 +100,86 @@ const createHttpError = (message, statusCode) => {
   return error;
 };
 
-const markBookingFailedAfterVerifiedPayment = async ({ bookingId, paymentId }) => {
-  try {
-    await Booking.findOneAndUpdate(
-      {
-        _id: bookingId,
-        $or: [
-          { status: "pending" },
-          { status: "paid", paymentId },
-        ],
-      },
-      {
-        $set: {
-          status: "failed",
-          paymentId: null,
-        },
-      }
-    );
+// The money was captured but the booking cannot be fulfilled: keep a record of
+// the payment and put the amount in the user's wallet.
+const refundCapturedPaymentToWallet = async ({
+  bookingId,
+  userId,
+  orderId,
+  paymentId,
+  signature,
+  method,
+  currency,
+  reason,
+}) => {
+  const session = await mongoose.startSession();
+  let result;
 
-    if (paymentId) {
-      await Payment.deleteOne({
-        bookingId,
+  try {
+    await session.withTransaction(async () => {
+      // Consuming the order here guarantees the money is credited only once.
+      const order = await consumePaymentOrder({
+        orderId,
         paymentId,
+        signature,
+        userId,
+        purpose: "movie",
+        refId: bookingId,
+        session,
       });
-    }
-  } catch (cleanupError) {
-    console.error("Failed to mark booking failed after payment error:", cleanupError);
+      const amount = Number((order.amountPaise / 100).toFixed(2));
+
+      await Booking.updateOne(
+        { _id: bookingId, userId, status: "pending" },
+        { $set: { status: "failed" } },
+        { session }
+      );
+
+      const [payment] = await Payment.create(
+        [
+          {
+            bookingId,
+            orderId,
+            paymentId,
+            signature,
+            method,
+            amount,
+            currency: currency || "INR",
+            status: "refunded",
+            refundId: `wallet_refund_${paymentId}`,
+          },
+        ],
+        { session }
+      );
+
+      const walletBalance = await creditRefundToWallet({
+        userId,
+        amount,
+        note: `Refund for booking (${bookingId}) that could not be completed`,
+        bookingId,
+        paymentRecordId: payment._id,
+        session,
+      });
+
+      result = {
+        success: false,
+        refundedToWallet: true,
+        refundedAmount: amount,
+        walletBalance,
+        bookingId: String(bookingId),
+        paymentId,
+        message: `${reason}. ₹${amount.toFixed(2)} has been added to your wallet.`,
+      };
+    });
+
+    emitAppEvent("wallet:refunded", {
+      userId,
+      amount: result.refundedAmount,
+      bookingId: String(bookingId),
+    });
+    return result;
+  } finally {
+    await session.endSession();
   }
 };
 
@@ -126,10 +193,10 @@ const normalizeSeatIds = (seatIds = []) =>
   );
 
 const resolveMovieShowContext = ({ movieId, cinemaId, showDate, showSlot }) => {
-  const normalizedMovieId = toIdString(movieId);
-  const normalizedCinemaId = normalizeString(cinemaId);
-  const normalizedShowDate = normalizeString(showDate);
-  const normalizedShowSlot = normalizeString(showSlot);
+  const normalizedMovieId = normalizeItemId(movieId);
+  const normalizedCinemaId = normalizeVenueId(cinemaId);
+  const normalizedShowDate = normalizeShowDate(showDate);
+  const normalizedShowSlot = normalizeShowSlot(showSlot);
 
   return {
     movieId: normalizedMovieId,
@@ -146,18 +213,18 @@ const resolveMovieShowContext = ({ movieId, cinemaId, showDate, showSlot }) => {
 };
 
 const calculateMovieSeatTotal = (cinema, seatIds = []) => {
-  const selectedSeatIds = new Set(seatIds);
+  const prices = new Map(
+    effectiveLayout(cinema).rows.flatMap((row) =>
+      row.seats.map((seat) => [seat.seatId, seat.price])
+    )
+  );
 
-  return cinema.seats.reduce((grandTotal, row) => {
-    const rowTotal = row.seats.reduce((total, seat) => {
-      if (!selectedSeatIds.has(seat.seatId)) {
-        return total;
-      }
-
-      return total + Number(getSeatPrice(row.row, seat.price) || 0);
-    }, 0);
-
-    return grandTotal + rowTotal;
+  return Array.from(new Set(seatIds)).reduce((total, seatId) => {
+    // A seat removed by an admin must not be booked for free.
+    if (!prices.has(seatId)) {
+      throw createHttpError(`Seat ${seatId} is no longer available`, 409);
+    }
+    return total + prices.get(seatId);
   }, 0);
 };
 
@@ -225,6 +292,10 @@ export const preparePayment = async (req, res) => {
 
     if (!cinema) {
       return res.status(404).json({ message: "Cinema not found" });
+    }
+
+    if (!(await Movie.exists({ _id: showContext.movieId }))) {
+      return res.status(404).json({ message: "Movie not found" });
     }
 
     await assertMovieSeatsReadyForPayment({
@@ -349,6 +420,10 @@ export const createOrder = async (req, res) => {
       throw createHttpError("Cinema not found", 404);
     }
 
+    if (!(await Movie.exists({ _id: showContext.movieId }).session(session))) {
+      throw createHttpError("Movie not found", 404);
+    }
+
     let total = calculateMovieSeatTotal(cinema, normalizedSeatIds);
     let couponApplication = null;
 
@@ -422,10 +497,19 @@ export const createOrder = async (req, res) => {
       { session }
     );
 
+    const amountPaise = Math.round(total * 100);
     const order = await razorpay.orders.create({
-      amount: total * 100,
+      amount: amountPaise,
       currency: "INR",
       receipt: createdBooking._id.toString(),
+    });
+
+    await recordPaymentOrder({
+      orderId: order.id,
+      userId,
+      purpose: "movie",
+      refId: createdBooking._id,
+      amountPaise,
     });
 
     await Booking.findByIdAndUpdate(
@@ -463,6 +547,7 @@ export const createOrder = async (req, res) => {
 
 export const verifyPayment = async (req, res) => {
   try {
+    const userId = toIdString(req.user?.id);
     const {
       razorpay_order_id,
       razorpay_payment_id,
@@ -470,20 +555,23 @@ export const verifyPayment = async (req, res) => {
       bookingId,
     } = req.body;
 
-    const sign = razorpay_order_id + "|" + razorpay_payment_id;
-    const expectedSign = crypto
-      .createHmac("sha256", process.env.RAZORPAY_SECRET)
-      .update(sign)
-      .digest("hex");
+    if (!userId) {
+      return res.status(401).json({ message: "Unauthorized" });
+    }
 
-    if (expectedSign !== razorpay_signature) {
-      return res.status(400).json({ message: "Invalid payment signature" });
+    if (
+      !razorpay_order_id ||
+      !razorpay_payment_id ||
+      !razorpay_signature ||
+      !mongoose.isValidObjectId(bookingId)
+    ) {
+      return res.status(400).json({ message: "Missing payment details" });
     }
 
     const result = await withPaymentIdempotency({
-      idempotencyKey: `movie:razorpay:${razorpay_payment_id}`,
+      idempotencyKey: `movie:razorpay:${userId}:${bookingId}:${razorpay_payment_id}`,
       onConflict: async () => {
-        const existingBooking = await Booking.findById(bookingId)
+        const existingBooking = await Booking.findOne({ _id: bookingId, userId })
           .select("_id status paymentId")
           .lean();
 
@@ -500,205 +588,247 @@ export const verifyPayment = async (req, res) => {
         throw createHttpError("Payment is already being processed", 409);
       },
       handler: async () => {
+        const existingBooking = await Booking.findOne({ _id: bookingId, userId })
+          .select("_id status paymentId")
+          .lean();
+
+        if (
+          existingBooking?.status === "paid" &&
+          existingBooking.paymentId === razorpay_payment_id
+        ) {
+          return {
+            success: true,
+            alreadyPaid: true,
+            bookingId: String(existingBooking._id),
+            paymentId: razorpay_payment_id,
+            earnedPoints: 0,
+          };
+        }
+
+        // Only used for the payment method shown in history, so a Razorpay
+        // outage here must not lose a captured payment.
+        let paymentDetails = {};
+        try {
+          paymentDetails = await razorpay.payments.fetch(razorpay_payment_id);
+        } catch (fetchError) {
+          console.error("Failed to fetch Razorpay payment:", fetchError);
+        }
+
+        if (["failed", "refunded"].includes(paymentDetails.status)) {
+          throw createHttpError("This payment was not successful", 400);
+        }
+
         const session = await mongoose.startSession();
-        let shouldFailBookingAfterAbort = false;
+        let orderVerified = false;
+        let outcome;
 
         try {
-          session.startTransaction();
+          await session.withTransaction(async () => {
+            await consumePaymentOrder({
+              orderId: razorpay_order_id,
+              paymentId: razorpay_payment_id,
+              signature: razorpay_signature,
+              userId,
+              purpose: "movie",
+              refId: bookingId,
+              session,
+            });
+            orderVerified = true;
 
-          const booking = await Booking.findById(bookingId).session(session);
+            const booking = await Booking.findOne({ _id: bookingId, userId }).session(session);
 
-          if (!booking) {
-            throw createHttpError("Booking not found", 404);
-          }
+            if (!booking || booking.status !== "pending") {
+              throw createHttpError("This booking is no longer payable", 409);
+            }
 
-          if (booking.status === "paid") {
-            await session.abortTransaction();
-            return {
-              success: true,
-              alreadyPaid: true,
-              bookingId: String(booking._id),
-              paymentId: booking.paymentId || razorpay_payment_id,
-              earnedPoints: 0,
-            };
-          }
+            const showId = booking.showId || resolveBookingShowId(booking);
+            const seatIds = normalizeSeatIds(booking.seatIds);
+            const { valid } = await assertMovieSeatLocksAreStillValid({
+              showId,
+              seatIds,
+              userId: booking.userId,
+            });
 
-          if (booking.status !== "pending") {
-            throw createHttpError("Booking is not payable", 400);
-          }
+            if (!valid) {
+              throw createHttpError("Seat no longer available", 409);
+            }
 
-          const paymentDetails = await razorpay.payments.fetch(razorpay_payment_id);
-          shouldFailBookingAfterAbort = true;
-          const showId = booking.showId || resolveBookingShowId(booking);
-          const seatIds = normalizeSeatIds(booking.seatIds);
-          const { valid } = await assertMovieSeatLocksAreStillValid({
-            showId,
-            seatIds,
-            userId: booking.userId,
+            const { available } = await ensureSeatsNotBooked({
+              showId,
+              seatIds,
+              session,
+            });
+
+            if (!available) {
+              throw createHttpError("Seat no longer available", 409);
+            }
+
+            booking.status = "paid";
+            booking.paymentId = razorpay_payment_id;
+            booking.showId = showId;
+            booking.seatIds = seatIds;
+            await booking.save({ session });
+
+            await createBookedSeatsForBooking({
+              booking,
+              paymentId: razorpay_payment_id,
+              showType: booking.showType || "movie",
+              session,
+            });
+
+            const payment = new Payment({
+              bookingId: booking._id,
+              orderId: razorpay_order_id,
+              paymentId: razorpay_payment_id,
+              signature: razorpay_signature,
+              method: paymentDetails.method,
+              amount: booking.amount,
+              currency: paymentDetails.currency || "INR",
+              status: "success",
+            });
+
+            await payment.save({ session });
+
+            if (booking.userCouponId) {
+              await markCollectedCouponUsed({
+                userId: booking.userId,
+                userCouponId: booking.userCouponId,
+                bookingId: booking._id,
+                session,
+              });
+            }
+
+            if (booking.rewardPointsRedeemed > 0) {
+              const rewardUser = await User.findOneAndUpdate(
+                {
+                  _id: booking.userId,
+                  rewardPoints: { $gte: booking.rewardPointsRedeemed },
+                },
+                { $inc: { rewardPoints: -booking.rewardPointsRedeemed } },
+                { new: true, session }
+              );
+
+              if (!rewardUser) {
+                throw createHttpError("Insufficient reward points at time of deduction", 409);
+              }
+
+              await RewardTransaction.create(
+                [
+                  {
+                    user: booking.userId,
+                    type: "redeem",
+                    points: booking.rewardPointsRedeemed,
+                    balanceBefore: Number(
+                      (rewardUser.rewardPoints + booking.rewardPointsRedeemed).toFixed(2)
+                    ),
+                    balanceAfter: Number(rewardUser.rewardPoints.toFixed(2)),
+                    bookingId: booking._id,
+                  },
+                ],
+                { session }
+              );
+            }
+
+            const canEarnReward =
+              Number(booking.rewardPointsRedeemed || 0) === 0 &&
+              Number(booking.amount || 0) > 0;
+            const earningUser = canEarnReward
+              ? await User.findById(booking.userId).select("membership").session(session)
+              : null;
+            const rewardEarnRate = await getRewardEarnRateForMembership(
+              null,
+              earningUser?.membership
+            );
+            const rewardPoints = canEarnReward
+              ? Number((Number(booking.amount || 0) * rewardEarnRate).toFixed(2))
+              : 0;
+            // RewardTransaction points start at 1.
+            const earnedPoints = rewardPoints >= 1 ? rewardPoints : 0;
+
+            if (earnedPoints > 0) {
+              const rewardUser = await User.findByIdAndUpdate(
+                booking.userId,
+                { $inc: { rewardPoints: earnedPoints } },
+                { new: true, session }
+              );
+
+              if (!rewardUser) {
+                throw createHttpError("User not found for reward credit", 404);
+              }
+
+              await RewardTransaction.create(
+                [
+                  {
+                    user: booking.userId,
+                    type: "earn",
+                    points: earnedPoints,
+                    balanceBefore: Number(
+                      (rewardUser.rewardPoints - earnedPoints).toFixed(2)
+                    ),
+                    balanceAfter: Number(rewardUser.rewardPoints.toFixed(2)),
+                    bookingId: booking._id,
+                  },
+                ],
+                { session }
+              );
+            }
+
+            outcome = { booking, showId, seatIds, earnedPoints };
           });
-
-          if (!valid) {
-            throw createHttpError("Seat no longer available", 409);
+        } catch (error) {
+          // Signature or order mismatch: nothing was proven to have been paid.
+          if (!orderVerified) {
+            throw error;
           }
 
-          const { available } = await ensureSeatsNotBooked({
-            showId,
-            seatIds,
-            session,
-          });
+          console.error("Booking could not be completed after payment:", error);
 
-          if (!available) {
-            throw createHttpError("Seat no longer available", 409);
-          }
-
-          booking.status = "paid";
-          booking.paymentId = razorpay_payment_id;
-          booking.showId = showId;
-          booking.seatIds = seatIds;
-          await booking.save({ session });
-
-          await createBookedSeatsForBooking({
-            booking,
-            paymentId: razorpay_payment_id,
-            showType: booking.showType || "movie",
-            session,
-          });
-
-          const payment = new Payment({
-            bookingId: booking._id,
+          return refundCapturedPaymentToWallet({
+            bookingId,
+            userId,
             orderId: razorpay_order_id,
             paymentId: razorpay_payment_id,
             signature: razorpay_signature,
             method: paymentDetails.method,
-            amount: booking.amount,
             currency: paymentDetails.currency,
-            status: "success",
+            reason:
+              error.statusCode && error.statusCode < 500
+                ? error.message
+                : "The booking could not be completed",
           });
-
-          await payment.save({ session });
-
-          if (booking.userCouponId) {
-            await markCollectedCouponUsed({
-              userId: booking.userId,
-              couponId: booking.userCouponId,
-              bookingId: booking._id,
-              session,
-            });
-          }
-
-          if (booking.rewardPointsRedeemed > 0) {
-            const rewardUser = await User.findOneAndUpdate(
-              {
-                _id: booking.userId,
-                rewardPoints: { $gte: booking.rewardPointsRedeemed },
-              },
-              { $inc: { rewardPoints: -booking.rewardPointsRedeemed } },
-              { new: true, session }
-            );
-
-            if (!rewardUser) {
-              throw createHttpError("Insufficient reward points at time of deduction", 409);
-            }
-
-            await RewardTransaction.create(
-              [
-                {
-                  user: booking.userId,
-                  type: "redeem",
-                  points: booking.rewardPointsRedeemed,
-                  balanceBefore: Number(
-                    (rewardUser.rewardPoints + booking.rewardPointsRedeemed).toFixed(2)
-                  ),
-                  balanceAfter: Number(rewardUser.rewardPoints.toFixed(2)),
-                  bookingId: booking._id,
-                },
-              ],
-              { session }
-            );
-          }
-
-          const canEarnReward =
-            Number(booking.rewardPointsRedeemed || 0) === 0 &&
-            Number(booking.amount || 0) > 0;
-          const earningUser = canEarnReward
-            ? await User.findById(booking.userId).select("membership").session(session)
-            : null;
-          const rewardEarnRate = await getRewardEarnRateForMembership(
-            null,
-            earningUser?.membership
-          );
-          const earnedPoints = canEarnReward
-            ? Number((Number(booking.amount || 0) * rewardEarnRate).toFixed(2))
-            : 0;
-
-          if (earnedPoints > 0) {
-            const rewardUser = await User.findByIdAndUpdate(
-              booking.userId,
-              { $inc: { rewardPoints: earnedPoints } },
-              { new: true, session }
-            );
-
-            if (!rewardUser) {
-              throw createHttpError("User not found for reward credit", 404);
-            }
-
-            await RewardTransaction.create(
-              [
-                {
-                  user: booking.userId,
-                  type: "earn",
-                  points: earnedPoints,
-                  balanceBefore: Number(
-                    (rewardUser.rewardPoints - earnedPoints).toFixed(2)
-                  ),
-                  balanceAfter: Number(rewardUser.rewardPoints.toFixed(2)),
-                  bookingId: booking._id,
-                },
-              ],
-              { session }
-            );
-          }
-
-          await session.commitTransaction();
-
-          try {
-            await finalizeSeatLocksAfterBooking({
-              showId,
-              seatIds,
-              bookingId: booking._id,
-              userId: booking.userId,
-            });
-          } catch (realtimeError) {
-            console.error("Post-booking seat cleanup failed:", realtimeError);
-          }
-
-          return {
-            success: true,
-            bookingId: String(booking._id),
-            paymentId: razorpay_payment_id,
-            earnedPoints,
-            showId,
-          };
-        } catch (error) {
-          if (session.inTransaction()) {
-            await session.abortTransaction();
-          }
-
-          if (shouldFailBookingAfterAbort) {
-            await markBookingFailedAfterVerifiedPayment({
-              bookingId,
-              paymentId: razorpay_payment_id,
-            });
-          }
-
-          throw error;
         } finally {
-          session.endSession();
+          await session.endSession();
         }
+
+        const { booking, showId, seatIds, earnedPoints } = outcome;
+        emitAppEvent("booking:confirmed", {
+          userId,
+          bookingId: String(booking._id),
+          category: "movie",
+        });
+
+        try {
+          await finalizeSeatLocksAfterBooking({
+            showId,
+            seatIds,
+            bookingId: booking._id,
+            userId: booking.userId,
+          });
+        } catch (realtimeError) {
+          console.error("Post-booking seat cleanup failed:", realtimeError);
+        }
+
+        return {
+          success: true,
+          bookingId: String(booking._id),
+          paymentId: razorpay_payment_id,
+          earnedPoints,
+          showId,
+        };
       },
     });
 
-    res.json(result);
+    res.status(result.refundedToWallet ? 409 : 200).json(result);
   } catch (error) {
     console.error(error);
     res.status(error.statusCode || 500).json({
@@ -711,11 +841,17 @@ export const verifyPayment = async (req, res) => {
 // POST /payment/fail
 export const markPaymentFailed = async (req, res) => {
   try {
+    const userId = toIdString(req.user?.id);
     const { bookingId } = req.body;
 
-    await Booking.findByIdAndUpdate(bookingId, {
-      status: "failed",
-    });
+    if (!userId || !mongoose.isValidObjectId(bookingId)) {
+      return res.status(400).json({ message: "Missing booking details" });
+    }
+
+    await Booking.updateOne(
+      { _id: bookingId, userId, status: "pending" },
+      { $set: { status: "failed" } }
+    );
 
     res.json({ success: true });
 
@@ -911,9 +1047,10 @@ export const payWithWallet = async (req, res) => {
             null,
             user.membership
           );
-          const earnedPoints = canEarnReward
+          const rewardPoints = canEarnReward
             ? Number((amount * rewardEarnRate).toFixed(2))
             : 0;
+          const earnedPoints = rewardPoints >= 1 ? rewardPoints : 0;
 
           if (earnedPoints > 0) {
             const rewardUser = await User.findByIdAndUpdate(
@@ -964,6 +1101,11 @@ export const payWithWallet = async (req, res) => {
           }
 
           await session.commitTransaction();
+          emitAppEvent("booking:confirmed", {
+            userId,
+            bookingId: String(booking._id),
+            category: "movie",
+          });
 
           try {
             await finalizeSeatLocksAfterBooking({
@@ -1027,7 +1169,28 @@ export const getPaymentTransactions = async (req, res) => {
       ? new mongoose.Types.ObjectId(userId)
       : null;
 
+    // Narrow to this user's payments before any $lookup (the indexed fields).
+    const ownerMatch = {
+      userId: { $in: [String(userId), ...(userObjectId ? [userObjectId] : [])] },
+    };
+    const [bookingIdLists, subscriptionIds] = await Promise.all([
+      Promise.all(
+        ["bookings", "sportbookings", "trainbookings"].map((name) =>
+          mongoose.connection.collection(name).distinct("_id", ownerMatch)
+        )
+      ),
+      userObjectId ? Subscription.distinct("_id", { userId: userObjectId }) : [],
+    ]);
+
     const basePipeline = [
+      {
+        $match: {
+          $or: [
+            { bookingId: { $in: bookingIdLists.flat() } },
+            { subscriptionId: { $in: subscriptionIds } },
+          ],
+        },
+      },
       {
         $lookup: {
           from: "bookings",
@@ -1477,7 +1640,11 @@ export const exportStatement = async (req, res) => {
     }
 
     if (type === "booking") {
+      const bookingIds = await mongoose.connection
+        .collection("bookings")
+        .distinct("_id", { userId: String(userId) });
       const paymentRows = await Payment.aggregate([
+        { $match: { bookingId: { $in: bookingIds } } },
         {
           $lookup: {
             from: "bookings",

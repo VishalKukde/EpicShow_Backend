@@ -23,7 +23,9 @@ const walletTransactionSchema = new mongoose.Schema(
         "booking_payment",
         "subscription",
         "refund",
-        "admin_adjustment"
+        "admin_adjustment",
+        "split_share",
+        "referral"
       ],
       required: true,
     },

@@ -1,5 +1,6 @@
 import Movie from "../models/Movie.js";
 import { getRedisClient } from "../../../config/redis.js";
+import { parseYouTubeId, youTubeWatchUrl } from "../utils/youtube.js";
 
 const LATEST_RELEASES_CACHE_PREFIX = "movies:latest-releases";
 const LATEST_RELEASES_CACHE_TTL_SECONDS = Math.max(
@@ -74,7 +75,8 @@ export const getMovies = async (req, res) => {
     const movies = await Movie.find();
     res.json(movies);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error("Movie fetch error:", err);
+    res.status(500).json({ message: "Failed to fetch movies" });
   }
 };
 
@@ -98,7 +100,8 @@ export const getLatestReleases = async (req, res) => {
 
     res.json(movies);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error("Movie fetch error:", err);
+    res.status(500).json({ message: "Failed to fetch movies" });
   }
 };
 
@@ -112,7 +115,8 @@ export const getUpcomingMovies = async (req, res) => {
       .lean();
     res.json(movies);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error("Movie fetch error:", err);
+    res.status(500).json({ message: "Failed to fetch movies" });
   }
 };
 
@@ -136,6 +140,8 @@ export const createMovie = async (req, res) => {
         description,
         genre,
         imageUrl,
+        backdropUrl,
+        trailerUrl,
         language,
         runtimeMinutes,
         rating,
@@ -170,6 +176,11 @@ export const createMovie = async (req, res) => {
         }
       }
 
+      const hasTrailer =
+        trailerUrl !== undefined && trailerUrl !== null && String(trailerUrl).trim() !== "";
+      const trailerId = hasTrailer ? parseYouTubeId(trailerUrl) : null;
+      if (hasTrailer && !trailerId) missing.push("trailerUrl (must be a YouTube video URL)");
+
       if (missing.length > 0) {
         return { error: missing };
       }
@@ -184,6 +195,10 @@ export const createMovie = async (req, res) => {
         description: description.trim(),
         genre: genre.map((item) => String(item).trim()).filter(Boolean),
         imageUrl: imageUrl.trim(),
+        ...(typeof backdropUrl === "string" && backdropUrl.trim()
+          ? { backdropUrl: backdropUrl.trim() }
+          : {}),
+        ...(trailerId ? { trailerUrl: youTubeWatchUrl(trailerId) } : {}),
         language: language.trim(),
         runtimeMinutes: Number(runtimeMinutes),
         rating: ratingValue,
@@ -206,7 +221,9 @@ export const createMovie = async (req, res) => {
 
     return res.status(201).json(Array.isArray(payload) ? created : created[0]);
   } catch (err) {
-    return res.status(500).json({ message: err.message || "Failed to create movie" });
+    const invalid = err.name === "ValidationError" || err.name === "CastError";
+    if (!invalid) console.error("Failed to create movie:", err);
+    return res.status(invalid ? 400 : 500).json({ message: invalid ? err.message : "Failed to create movie" });
   }
 };
 
@@ -220,7 +237,9 @@ export const deleteMovie = async (req, res) => {
     await invalidateLatestReleasesCache();
     return res.json({ message: "Movie deleted successfully", id });
   } catch (err) {
-    return res.status(500).json({ message: err.message || "Failed to delete movie" });
+    const invalid = err.name === "ValidationError" || err.name === "CastError";
+    if (!invalid) console.error("Failed to delete movie:", err);
+    return res.status(invalid ? 400 : 500).json({ message: invalid ? err.message : "Failed to delete movie" });
   }
 };
 

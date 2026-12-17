@@ -93,7 +93,7 @@ export const getGamingBookings = async (req, res) => {
         $addFields: {
           hour24: {
             $cond: [
-              { $eq: ["$period", "PM"] },
+              { $eq: [{ $toUpper: "$period" }, "PM"] },
               {
                 $cond: [
                   { $eq: ["$hour", 12] },
@@ -141,13 +141,20 @@ export const getGamingBookings = async (req, res) => {
         $addFields: {
           status: {
             $cond: [
-              { $lt: ["$showDateTime", "$$NOW"] },
+              {
+                $and: [
+                  { $lt: ["$showDateTime", "$$NOW"] },
+                  { $in: ["$status", ["pending", "paid"]] },
+                ],
+              },
               "expired",
               "$status",
             ],
           },
         },
       },
+      // The booking cards read the date from showTime.
+      { $addFields: { showTime: "$showDateTime" } },
       {
         $project: {
           hour: 0,

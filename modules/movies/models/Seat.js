@@ -12,6 +12,11 @@ const SeatSchema = new mongoose.Schema({
   unique: true
   },
 
+  // Set once an admin saves the layout; until then the legacy rules apply.
+  customized: { type: Boolean, default: false },
+  columns: { type: Number },
+  aisles: { type: [Number], default: [] },
+
   // 💺 Seat layout for this cinema
   seats: [
     {
@@ -35,7 +40,10 @@ const SeatSchema = new mongoose.Schema({
           price: {
             type: Number,
             required: true,
-          }
+          },
+
+          // Grid column, so gaps stay where the admin put them
+          col: { type: Number },
         }
       ]
     }

@@ -12,6 +12,11 @@ const BookingSchema = new mongoose.Schema({
   date: String,
   slot: String,
   seatIds: [String],
+  // Events only: what was bought per ticket type. seatIds holds one code per ticket.
+  tickets: {
+    type: [{ _id: false, key: String, name: String, price: Number, quantity: Number }],
+    default: undefined,
+  },
   amount: Number,
   coupon: String,
   couponId: {
@@ -60,5 +65,7 @@ const BookingSchema = new mongoose.Schema({
     default: Date.now
   }
 });
+
+BookingSchema.index({ userId: 1, status: 1 });
 
 export default mongoose.model("Booking", BookingSchema);

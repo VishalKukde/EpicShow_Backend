@@ -7,23 +7,34 @@ import {
   releaseSeatLocks,
 } from "../services/seat-lock.service.js";
 import { emitSeatLocked, emitSeatUnlocked } from "../socket/show.socket.js";
-import { buildShowId, getSeatPrice, normalizeString, toIdString } from "../utils/show.utils.js";
+import {
+  buildShowId,
+  getShowIdVariants,
+  normalizeString,
+  toIdString,
+} from "../utils/show.utils.js";
+import { effectiveLayout } from "../utils/seat-layout.utils.js";
 import { getTicketLimitForMembership } from "../../subscription/service/pro-perks.service.js";
 
-const mapSeatLayoutPreview = (cinema) => ({
-  id: toIdString(cinema._id),
-  name: cinema.name,
-  cinemaId: cinema.cinemaId,
-  seats: cinema.seats.map((row) => ({
-    row: row.row,
-    seats: row.seats.map((seat) => ({
-      id: normalizeString(seat.seatId),
-      number: Number(seat.number),
-      price: getSeatPrice(row.row, seat.price),
-      status: "available",
+const mapSeatLayoutPreview = (cinema) => {
+  const layout = effectiveLayout(cinema);
+
+  return {
+    id: toIdString(cinema._id),
+    name: cinema.name,
+    cinemaId: cinema.cinemaId,
+    seats: layout.rows.map((row) => ({
+      row: row.row,
+      seats: row.seats.map((seat) => ({
+        id: seat.seatId,
+        number: seat.number,
+        price: seat.price,
+        col: seat.col,
+        status: "available",
+      })),
     })),
-  })),
-});
+  };
+};
 
 const resolveShowPayload = ({ movieId, itemId, eventId, cinemaId, showDate, showSlot }) => {
   const resolvedItemId = toIdString(itemId || eventId || movieId);
@@ -48,7 +59,7 @@ const resolveShowPayload = ({ movieId, itemId, eventId, cinemaId, showDate, show
 export const getMovieSeatLayouts = async (_req, res) => {
   try {
     const cinemas = await Seat.find({})
-      .select("name cinemaId seats")
+      .select("name cinemaId seats customized columns aisles")
       .sort({ name: 1 })
       .lean();
 
@@ -85,22 +96,25 @@ export const getSeatLayoutByCinemaId = async (req, res) => {
       return res.status(404).json({ message: "Cinema not found" });
     }
 
-    const allSeatIds = cinema.seats.flatMap((row) =>
-      row.seats.map((seat) => normalizeString(seat.seatId))
-    );
+    const layout = effectiveLayout(cinema);
+    const allSeatIds = layout.rows.flatMap((row) => row.seats.map((seat) => seat.seatId));
 
     const [bookedSeats, lockOwners] = await Promise.all([
-      BookedSeat.find({ showId: showContext.showId }).select("seatId").lean(),
+      BookedSeat.find({ showId: { $in: getShowIdVariants(showContext.showId) } })
+        .select("seatId")
+        .lean(),
       getSeatLockOwners({ showId: showContext.showId, seatIds: allSeatIds }),
     ]);
 
     const bookedSeatIds = new Set(bookedSeats.map((seat) => normalizeString(seat.seatId)));
     const currentUserId = toIdString(userId);
 
-    const mergedLayout = cinema.seats.map((row) => ({
+    const mergedLayout = layout.rows.map((row) => ({
       row: row.row,
+      columns: layout.columns,
+      aisles: layout.aisles,
       seats: row.seats.map((seat) => {
-        const seatId = normalizeString(seat.seatId);
+        const { seatId } = seat;
         const lockOwner = lockOwners.get(seatId);
 
         let status = "available";
@@ -114,8 +128,9 @@ export const getSeatLayoutByCinemaId = async (req, res) => {
 
         return {
           id: seatId,
-          number: Number(seat.number),
-          price: getSeatPrice(row.row, seat.price),
+          number: seat.number,
+          price: seat.price,
+          col: seat.col,
           status,
         };
       }),
@@ -156,9 +171,12 @@ export const lockSeat = async (req, res) => {
       return res.status(404).json({ message: "Cinema not found" });
     }
 
-    const allSeatIds = cinema.seats.flatMap((row) =>
-      row.seats.map((seat) => normalizeString(seat.seatId))
+    const allSeatIds = effectiveLayout(cinema).rows.flatMap((row) =>
+      row.seats.map((seat) => seat.seatId)
     );
+    if (!allSeatIds.includes(normalizedSeatId)) {
+      return res.status(409).json({ message: "This seat is no longer available" });
+    }
     const lockOwners = await getSeatLockOwners({
       showId: showContext.showId,
       seatIds: allSeatIds,
@@ -176,8 +194,9 @@ export const lockSeat = async (req, res) => {
       });
     }
 
+    const showIdVariants = getShowIdVariants(showContext.showId);
     const alreadyBooked = await BookedSeat.exists({
-      showId: showContext.showId,
+      showId: { $in: showIdVariants },
       seatId: normalizedSeatId,
     });
 
@@ -197,7 +216,7 @@ export const lockSeat = async (req, res) => {
     }
 
     const bookedAfterLock = await BookedSeat.exists({
-      showId: showContext.showId,
+      showId: { $in: showIdVariants },
       seatId: normalizedSeatId,
     });
 

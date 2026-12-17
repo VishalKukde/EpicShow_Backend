@@ -9,6 +9,8 @@ import {
   searchSportsInDb,
   searchGamingInDb,
   searchTrainsInDb,
+  searchEventsInDb,
+  getUserPayments,
 } from "./mongoTools.service.js";
 import { buildUserAiSystemPrompt } from "../prompts/userAi.prompt.js";
 
@@ -30,6 +32,12 @@ function extractMovieSearchTerm(text = "") {
   // Remove platform & media context stopwords & words like "available", "there", "in db", etc.
   cleaned = cleaned.replace(
     /\b(available in epicshow|available in db|in the database|in db|on epicshow|in catalog|catalog|tickets?|showtimes?|playing|movies?|films?|cinema|available|there|present|now|today|tonight)\b/gi,
+    " "
+  );
+
+  // Attribute / question words: "what is the runtime of Leo" -> "Leo"
+  cleaned = cleaned.replace(
+    /\b(and|or|what|which|when|where|who|whose|how|long|much|many|the|a|an|of|for|in|on|at|to|does|did|will|would|has|have|its|it|this|that|runtime|duration|length|rating|rated|ratings|genre|genres|language|languages|release|released|date|price|prices|cost|cast|actors?|director|story|plot|synopsis|review|reviews|trailer|timing|timings|time|seat|seats|me|please|i|want|know|give|tell)\b/gi,
     " "
   );
 
@@ -67,18 +75,63 @@ function extractTrainRoute(text = "") {
  * @param {string} text
  * @returns {string|null}
  */
-function extractSportsKeyword(text = "") {
+function extractSportsKeyword(text = "", sportMentioned = false) {
   const lower = text.toLowerCase();
-  const knownKeywords = [
-    "csk", "chennai", "mumbai indians", "mumbai", "rcb", "bengaluru", "rajasthan royals", "rajasthan",
-    "kolkata knight riders", "kolkata", "sunrisers", "hyderabad", "delhi capitals", "delhi",
-    "punjab kings", "punjab", "gujarat titans", "gujarat", "lucknow", "ipl", "cricket", "football",
-    "wankhede", "chepauk", "stadium"
+  // Team / league names are specific enough on their own
+  const teamKeywords = [
+    "csk", "mumbai indians", "rcb", "rajasthan royals", "kolkata knight riders", "sunrisers",
+    "delhi capitals", "punjab kings", "gujarat titans", "lucknow super giants", "ipl", "cricket", "football",
+    "wankhede", "chepauk",
   ];
-  for (const kw of knownKeywords) {
-    if (lower.includes(kw)) {
-      return kw;
+  for (const kw of teamKeywords) {
+    if (new RegExp(`\\b${kw}\\b`).test(lower)) return kw;
+  }
+  // Bare city names ("mumbai") only mean sports when a sport was actually mentioned
+  if (sportMentioned) {
+    const cities = ["chennai", "mumbai", "bengaluru", "bangalore", "kolkata", "hyderabad", "delhi", "punjab", "gujarat", "rajasthan", "lucknow"];
+    for (const city of cities) {
+      if (lower.includes(city)) return city;
     }
+  }
+  return null;
+}
+
+const EVENT_CITIES = ["mumbai", "delhi", "bengaluru", "bangalore", "pune", "hyderabad", "chennai", "kolkata", "ahmedabad", "jaipur", "goa", "gurgaon", "noida"];
+const EVENT_CATEGORY_WORDS = {
+  concert: "concert", concerts: "concert", gig: "concert", festival: "festival", festivals: "festival",
+  comedy: "comedy", standup: "comedy", "stand-up": "comedy", workshop: "workshop", workshops: "workshop",
+  conference: "conference", conferences: "conference", meetup: "conference",
+};
+
+/** Event keyword: a city or title words, with filler (dates, "any events", ...) removed. */
+function extractEventQuery(text = "") {
+  const lower = text.toLowerCase();
+  const city = EVENT_CITIES.find((c) => lower.includes(c));
+  if (city) return { query: city === "bangalore" ? "bengaluru" : city };
+  const cleaned = lower
+    .replace(/[?!.,;:'"’]/g, " ")
+    .replace(
+      /\b(any|are|there|is|do|you|have|show|me|find|list|upcoming|latest|new|all|events?|concerts?|festivals?|comedy|stand-?up|workshops?|conferences?|meetups?|gigs?|live|shows?|tickets?|price|prices|cost|how|much|what|which|when|where|about|tell|details|of|for|the|a|an|in|on|at|near|this|next|coming|weekend|week|month|today|tonight|tomorrow|available|book|booking|to|can|i|want|going|happening|around|here|please|cheap|cheapest|best|good|my)\b/g,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+  return { query: cleaned.length >= 3 ? cleaned : null };
+}
+
+function extractEventCategory(text = "") {
+  for (const word of text.toLowerCase().split(/[^a-z-]+/)) {
+    if (EVENT_CATEGORY_WORDS[word]) return EVENT_CATEGORY_WORDS[word];
+  }
+  return null;
+}
+
+/** For follow-ups like "what is its runtime?" reuse the movie named earlier in the chat. */
+function lastMovieFromHistory(history = []) {
+  const userTurns = (Array.isArray(history) ? history : []).filter((h) => h?.role === "user" && typeof h.text === "string");
+  for (let i = userTurns.length - 1; i >= Math.max(0, userTurns.length - 3); i--) {
+    const candidate = extractMovieSearchTerm(userTurns[i].text);
+    if (candidate && candidate.split(/\s+/).length <= 5) return candidate;
   }
   return null;
 }
@@ -113,15 +166,23 @@ function analyzeIntent(text = "", history = []) {
   const mentionsTrain = /\b(train|trains|railway|irctc|pnr|berth|coach|station|shatabdi|rajdhani|express)\b/i.test(lower);
   const mentionsSports = /\b(sport|sports|cricket|football|match|matches|stadium|ipl|league|csk|rcb|mi)\b/i.test(lower);
   const mentionsGaming = /\b(gaming|game|games|vr|console|arcade|lan|bgmi|fifa|tournament|esports)\b/i.test(lower);
+  const mentionsEvent = /\b(event|events|concert|concerts|festival|festivals|comedy|stand-?up|workshop|workshops|conference|conferences|meetup|gig|gigs)\b/i.test(lower);
+  const isPolicyOrHelp =
+    /\b(how|why|policy|policies|cancel|cancellation|terms|rules?|allowed|fees?|charges?|login|log in|sign ?up|password|otp|membership|plans?|pro|support|contact|help|payment|upi|card|developer|developed|who (made|built))\b/i.test(lower);
 
   let selectedCategory = null;
   if (mentionsMovie) selectedCategory = "movie";
+  else if (mentionsEvent) selectedCategory = "event";
   else if (mentionsTrain) selectedCategory = "train";
   else if (mentionsSports) selectedCategory = "sports";
   else if (mentionsGaming) selectedCategory = "gaming";
 
   // Booking query detection
   const isBookingQuery =
+    // "last movie booking details", "my recent tickets", "booking status", "did I book ..."
+    /\b(my|last|latest|recent|previous|past|booked)\b(\s+[\w-]+){0,3}\s+(bookings?|tickets?|reservations?|orders?)\b/i.test(lower) ||
+    /\b(bookings?|tickets?|reservations?)\s+(details?|status|history|info|information)\b/i.test(lower) ||
+    /\b(did|have|had) i (book|booked|bought)\b/i.test(lower) ||
     /\b(my booking|my ticket|last booking|latest booking|previous booking|show my ticket|booked ticket|booking details|my reservation|check my booking|what did i book|recent booking)\b/i.test(
       lower
     );
@@ -129,9 +190,11 @@ function analyzeIntent(text = "", history = []) {
   // If user asks for last booking, immediately retrieve bookings from DB (no disambiguation barrier)
   const needsBookings = isBookingQuery;
 
-  const needsRefunds = /\b(my refund|refund status|where is my refund|refund details|money back)\b/i.test(lower);
-
-  const needsCoupons = /\b(my coupon|my offer|my discount|promo code for me|available coupons|my vouchers)\b/i.test(lower);
+  const needsRefunds = /\b(refunds?|refunded|money back|cancel(l)?ed (booking|ticket|order))\b/i.test(lower);
+  const needsPayments =
+    /\b(payments?|paid|transactions?|charged|deducted|debited|receipt|invoice|razorpay|upi|payment failed|failed payment|subscription)\b/i.test(lower) &&
+    /\b(my|i|me|was|were|did|status|last|recent|failed|deducted|charged)\b/i.test(lower);
+  const needsCoupons = /\b(coupons?|offers?|promo( code)?|discounts?|vouchers?)\b/i.test(lower) && /\b(my|i|me|have|available|active)\b/i.test(lower);
 
   const isBookingAttempt =
     /\b(book|booking|reserve|reservation|buy|purchase|lock)\b.*\b(ticket|tickets|seat|seats|show|shows|pass|passes|berth|berths)\b/i.test(
@@ -146,9 +209,10 @@ function analyzeIntent(text = "", history = []) {
     lower.split(/\s+/).length <= 4;
 
   const needsWallet =
-    /\b(wallet|balance|my balance|wallet balance|my money|funds|cash balance|reward points|rewards|how much money|check balance)\b/i.test(
+    /\b(wallet|balance|my money|funds|cash balance|reward points?|rewards?|how much money|check balance)\b/i.test(
       lower
     );
+  const isPersonal = /\b(my|mine|me|i|i'm|im|i've|ive|did i|have i)\b/i.test(lower);
 
   const needsProfile =
     /\b(my profile|my account|my details|user details|account details|who am i|phone number|membership status)\b/i.test(
@@ -161,19 +225,38 @@ function analyzeIntent(text = "", history = []) {
       lower
     );
 
+  // "what can I watch tonight", "what's on", "something to see"
+  const wantsBrowse = /\b(watch|what'?s on|whats on|now playing|tonight|this weekend|something to (see|do))\b/i.test(lower);
+
   const wantsBestOrTop =
     /\b(best|top|highest rated|highest rating|greatest|finest|hit|favorite|recommend|recommended|suggestion|suggest)\b/i.test(
       lower
     );
 
   // Specific movie title candidate
+  // Only treat the text as a title when nothing else claimed the question, so
+  // "any concerts this weekend" or "how do I cancel" are not searched as movie names.
+  const otherDomain =
+    mentionsTrain || mentionsSports || mentionsGaming || mentionsEvent || needsBookings || needsRefunds ||
+    needsCoupons || needsWallet || needsProfile || needsPayments || isGreeting || isBookingAttempt || isPolicyOrHelp ||
+    wantsBestOrTop || isUpcomingMovies || wantsBrowse;
   let particularMovieCandidate = null;
-  if (!isUpcomingMovies) {
-    particularMovieCandidate = extractMovieSearchTerm(text);
+  if (!otherDomain) {
+    const found = extractMovieSearchTerm(text);
+    if (found && found.split(/\s+/).length <= 6) particularMovieCandidate = found;
+  }
+  // "its runtime?" / "and the rating?" - no title in this message, use the one from earlier
+  if (
+    !particularMovieCandidate &&
+    !otherDomain &&
+    /\b(it|its|that|this|same|above)\b/i.test(lower)
+  ) {
+    particularMovieCandidate = lastMovieFromHistory(history);
   }
 
   const needsMovieCatalog =
     mentionsMovie ||
+    wantsBrowse ||
     isUpcomingMovies ||
     particularMovieCandidate !== null ||
     wantsBestOrTop ||
@@ -181,7 +264,7 @@ function analyzeIntent(text = "", history = []) {
     (isBookingAttempt && !mentionsTrain && !mentionsSports && !mentionsGaming);
 
   // Sports sub-intents
-  const sportsKeyword = extractSportsKeyword(text);
+  const sportsKeyword = extractSportsKeyword(text, mentionsSports);
   const needsSports = mentionsSports || sportsKeyword !== null;
 
   // Gaming sub-intents
@@ -197,7 +280,27 @@ function analyzeIntent(text = "", history = []) {
   else if (lower.includes("coimbatore")) trainKeyword = "Coimbatore";
   else if (lower.includes("local")) trainKeyword = "Local";
 
-  const needsTrains = mentionsTrain || trainRoute !== null || trainKeyword !== null;
+  // Trains are not part of Epic AI: never queried, never answered
+  const needsTrains = false;
+  const asksAboutTrains = mentionsTrain || trainRoute !== null || trainKeyword !== null;
+
+  // Events
+  const needsEvents = mentionsEvent;
+  const eventQuery = needsEvents ? extractEventQuery(text).query : null;
+  const eventCategory = needsEvents ? extractEventCategory(text) : null;
+  const wantsPastEvents = /\b(past|previous|completed|ended|earlier|last)\b/i.test(lower);
+
+  // Policy / how-to questions need the knowledge base; pure data questions do not
+  const hasDataIntent =
+    needsBookings || needsRefunds || needsPayments || needsCoupons || needsWallet || needsProfile || needsMovieCatalog ||
+    needsSports || needsGaming || needsTrains || needsEvents;
+  const needsKnowledge = !isGreeting && (isPolicyOrHelp || !hasDataIntent);
+
+  // Anything else: a personal question gets the user's whole account picture, an open
+  // question gets a small look at what is on, so there is always something real to answer from.
+  const noSpecificIntent = !hasDataIntent && !isGreeting;
+  const needsSnapshot = noSpecificIntent && isPersonal;
+  const needsOverview = noSpecificIntent && !isPersonal && !isPolicyOrHelp;
 
   return {
     isGreeting,
@@ -216,10 +319,28 @@ function analyzeIntent(text = "", history = []) {
     needsGaming,
     gamingKeyword,
     needsTrains,
+    asksAboutTrains,
     trainRoute,
     trainKeyword,
+    needsPayments,
+    needsSnapshot,
+    needsOverview,
+    needsEvents,
+    eventQuery,
+    eventCategory,
+    wantsPastEvents,
+    needsKnowledge,
     isBookingAttempt,
   };
+}
+
+/** Past replies carry whole card blocks; keep just their titles so the prompt stays small. */
+function compactHistoryText(text = "") {
+  const withoutCards = text.replace(/:::([a-z-]+)([\s\S]*?)(?::::|$)/g, (_, kind, body) => {
+    const title = /^\s*(?:title|teams|trainName):\s*(.+)$/m.exec(body)?.[1]?.trim();
+    return title ? `[${kind}: ${title}]` : "";
+  });
+  return withoutCards.length > 500 ? withoutCards.slice(0, 500) + "…" : withoutCards;
 }
 
 /**
@@ -315,6 +436,37 @@ export async function streamChatResponse({
       }
     }
 
+    // 4b. Payments
+    if (intent.needsPayments) {
+      if (isAuthenticated) {
+        dbQueries.push(getUserPayments(userId, 5).then((res) => { dynamicUserData.user_payments = res; }));
+      } else {
+        dynamicUserData.user_payments = { authenticated: false, note: "User is not logged in. Tell the user to log in to view their payments." };
+      }
+    }
+
+    // 4c. Personal question with no clear topic: give the model the whole account picture
+    if (intent.needsSnapshot) {
+      if (isAuthenticated) {
+        dbQueries.push(
+          getUserProfileAndWallet(userId).then((res) => { dynamicUserData.user_wallet_and_profile = res; }),
+          getUserBookings(userId, null, 3).then((res) => { dynamicUserData.user_bookings = res; }),
+          getUserRefundStatus(userId).then((res) => { dynamicUserData.user_refunds = res; }),
+          getUserPayments(userId, 3).then((res) => { dynamicUserData.user_payments = res; })
+        );
+      } else {
+        dynamicUserData.account = { authenticated: false, note: "User is not logged in. If the question is about their account, tell them to log in." };
+      }
+    }
+
+    // 4d. Open question: a small look at what is on right now
+    if (intent.needsOverview) {
+      dbQueries.push(
+        searchMoviesInDb({ type: "playing", limit: 3 }).then((res) => { dynamicUserData.currently_playing_movies = res; }),
+        searchEventsInDb({ limit: 3 }).then((res) => { dynamicUserData.event_search = res; })
+      );
+    }
+
     // 5. Movies Database Queries
     if (intent.isUpcomingMovies) {
       dbQueries.push(
@@ -375,11 +527,30 @@ export async function streamChatResponse({
       );
     }
 
-    // Execute all database queries in parallel
-    await Promise.all(dbQueries);
+    // 9. Events (approved + upcoming, with real ticket types and live availability)
+    if (intent.needsEvents) {
+      dbQueries.push(
+        (async () => {
+          const params = { category: intent.eventCategory, includePast: intent.wantsPastEvents, limit: 4 };
+          let result = await searchEventsInDb({ ...params, query: intent.eventQuery });
+          dynamicUserData.event_search = result;
+          if (!result.found && intent.eventQuery) {
+            // Nothing by that name: say so, but also show what is on
+            dynamicUserData.other_upcoming_events = await searchEventsInDb({ ...params, query: null, limit: 3 });
+          }
+        })()
+      );
+    }
 
-    // 9. Semantic retrieval from verified platform markdown knowledge base
-    const knowledgeChunks = await retrieveKnowledge(message, 5);
+    // Knowledge search runs at the same time as the database lookups (it used to wait for them),
+    // and is skipped entirely for questions that are pure data lookups.
+    const knowledgePromise = intent.needsKnowledge
+      ? retrieveKnowledge(message, 6)
+          .then((chunks) => chunks.filter((c) => !/train|rail|irctc/i.test(`${c.file} ${c.category} ${c.title}`)).slice(0, 4))
+          .catch(() => [])
+      : Promise.resolve([]);
+
+    const [knowledgeChunks] = await Promise.all([knowledgePromise, Promise.all(dbQueries)]);
 
     // 10. Build system prompt
     const systemInstruction = buildUserAiSystemPrompt({
@@ -389,6 +560,7 @@ export async function streamChatResponse({
       knowledgeChunks,
       dynamicUserData: Object.keys(dynamicUserData).length > 0 ? dynamicUserData : null,
       isBookingAttempt: intent.isBookingAttempt,
+      asksAboutTrains: intent.asksAboutTrains,
     });
 
     // 11. Format conversation history
@@ -398,7 +570,7 @@ export async function streamChatResponse({
       if (h.text && typeof h.text === "string") {
         contents.push({
           role: h.role === "assistant" ? "model" : "user",
-          parts: [{ text: h.text }],
+          parts: [{ text: compactHistoryText(h.text) }],
         });
       }
     }

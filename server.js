@@ -31,20 +31,29 @@ import feedbackRoutes from "./modules/feedback/routes/feedback.routes.js";
 import notificationRoutes from "./modules/notifications/routes/notification.routes.js";
 import sectionRoutes from "./modules/sections/routes/section.routes.js";
 import platformRoutes from "./modules/platform/routes/platform.routes.js";
+import searchRoutes from "./modules/search/routes/search.routes.js";
 import { initializeChatSocket } from "./modules/chat/socket/chat.socket.js";
 import { initializeShowSocket } from "./modules/movies/socket/show.socket.js";
 import { initializePlatformSocket } from "./modules/platform/socket/platform.socket.js";
 import errorHandler from "./middleware/error.middleware.js";
 import { getRedisClient } from "./config/redis.js";
 import refundRoutes from "./modules/refunds/routes/refund.routes.js"
+import ticketRoutes from "./modules/tickets/routes/ticket.routes.js";
 import subscriptionRoutes from "./modules/subscription/routes/subscription.routes.js";
+import splitRoutes from "./modules/splits/routes/split.routes.js";
 import { handleRazorpaySubscriptionWebhook } from "./modules/subscription/controller/subscription.controller.js";
 import { startSubscriptionExpiryJob } from "./modules/subscription/jobs/subscription-expiry.job.js";
 import { startBookingExpiryJob } from "./modules/platform/jobs/booking-expiry.job.js";
 import { calibrate as calibrateTrustedTime } from "./modules/auth/service/trusted-time.service.js";
 import userAiRoutes from "./modules/user-ai/routes/userAi.routes.js";
+import referralRoutes from "./modules/referral/routes/referral.routes.js";
+import { initializeReferralRewards } from "./modules/referral/service/referral.service.js";
+import { startReferralRewardJob } from "./modules/referral/jobs/referral-reward.job.js";
 import { initializeKnowledgeBase } from "./modules/user-ai/services/rag.service.js";
 import { initializeNotificationWorker } from "./modules/notifications/workers/notification.worker.js";
+import alertRoutes from "./modules/alerts/routes/alert.routes.js";
+import { registerAlertListeners } from "./modules/alerts/listeners.js";
+import { startReminderJob } from "./modules/alerts/jobs/reminder.job.js";
 import dns from "dns";
 
 const app = express();
@@ -157,11 +166,17 @@ app.use("/", sectionRoutes);
 app.use("/", platformRoutes);
 app.use("/", offersRoutes);
 app.use("/", feedbackRoutes);
+app.use("/", searchRoutes);
 app.use("/", subscriptionRoutes);
+app.use("/", alertRoutes);
+app.use("/", splitRoutes);
 app.use("/tmdb", tmdbRoutes);
 app.use("/chat", chatRoutes);
 app.use("/admin", adminRoutes);
 app.use("/refunds", refundRoutes);
+app.use("/referrals", referralRoutes);
+initializeReferralRewards();
+app.use("/tickets", ticketRoutes);
 app.use("/user-ai", userAiRoutes);
 app.use("/api/user-ai", userAiRoutes);
 
@@ -184,6 +199,7 @@ const io = new Server(server, {
 initializeChatSocket(io);
 initializeShowSocket(io);
 initializePlatformSocket(io);
+registerAlertListeners();
 
 server.listen(process.env.PORT || 5000, () => {
   console.log(`Server running at http://localhost:${port}`);
@@ -192,6 +208,8 @@ server.listen(process.env.PORT || 5000, () => {
   calibrateTrustedTime({ force: true }).catch(() => { });
   startSubscriptionExpiryJob();
   startBookingExpiryJob();
+  startReminderJob();
+  startReferralRewardJob();
   initializeKnowledgeBase();
   initializeNotificationWorker();
 });

@@ -59,6 +59,8 @@ const userSchema = new mongoose.Schema(
     preferences: {
       darkMode: { type: Boolean, default: false },
       notifications: { type: Boolean, default: false },
+      // Show and train reminders, about 3 hours before start.
+      bookingReminders: { type: Boolean, default: true },
       seat: {
         movieSeat: {
           type: String,
@@ -128,6 +130,22 @@ const userSchema = new mongoose.Schema(
 
     refreshToken: String,
 
+    // Password reset: only the SHA-256 of the mailed token is stored.
+    passwordResetTokenHash: { type: String, select: false },
+    passwordResetExpires: { type: Date, select: false },
+
+    // Refer a friend. No defaults: the sparse unique index needs the code absent.
+    referralCode: { type: String },
+    referredBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+    referralRewardStatus: { type: String, enum: ["pending", "awaiting", "rewarded", "ineligible"] },
+    // The booking being waited on while "awaiting"; paid once it has started.
+    referralBookingId: { type: String },
+    referralBookingCategory: { type: String },
+    referralDueAt: { type: Date },
+    referralReleasedAt: { type: Date },
+    referralRewardAmount: { type: Number },
+    referralRewardedAt: { type: Date },
+
     tokenVersion: {
       type: Number,
       default: 0,
@@ -139,6 +157,9 @@ const userSchema = new mongoose.Schema(
 
 // Index
 userSchema.index({ email: 1 });
+userSchema.index({ referralCode: 1 }, { unique: true, sparse: true });
+userSchema.index({ referredBy: 1 }, { sparse: true });
+userSchema.index({ passwordResetTokenHash: 1 }, { sparse: true });
 
 // Hash password
 userSchema.pre("save", async function () {

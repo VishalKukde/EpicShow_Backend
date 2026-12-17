@@ -1,5 +1,7 @@
 
 import Payment from "../../movies/models/Payment.js";
+import Booking from "../../movies/models/Booking.js";
+import SportBooking from "../../sports/models/Booking.js";
 import TrainBooking from "../../trains/models/TrainBooking.js";
 
 async function syncUserCancelledTrainRefundPayments(userId) {
@@ -7,13 +9,19 @@ async function syncUserCancelledTrainRefundPayments(userId) {
     userId,
     status: "cancelled",
     "payment.transactionId": { $nin: [null, ""] },
+    "payment.status": "success",
   })
     .populate("trainId", "trainName trainNumber fromStation toStation")
     .limit(100);
 
+  const refundedIds = await Payment.find({
+    bookingId: { $in: cancelledTrainBookings.map((booking) => booking._id) },
+    status: "refunded",
+  }).distinct("bookingId");
+  const refunded = new Set(refundedIds.map(String));
+
   await Promise.all(cancelledTrainBookings.map(async (booking) => {
-    const existingPayment = await Payment.findOne({ bookingId: booking._id });
-    if (existingPayment?.status === "refunded") return;
+    if (refunded.has(String(booking._id))) return;
 
     const train = booking.trainId || {};
     const title = train?.trainName
@@ -23,8 +31,14 @@ async function syncUserCancelledTrainRefundPayments(userId) {
       ? `${train.fromStation} to ${train.toStation}`
       : "Train journey";
 
+    // The status filter stops a refund that completed a moment ago from being
+    // reopened; the upsert then hits the unique paymentId and is ignored.
     await Payment.findOneAndUpdate(
-      { bookingId: booking._id },
+      {
+        bookingId: booking._id,
+        paymentId: booking.payment.transactionId,
+        status: { $ne: "refunded" },
+      },
       {
         $set: {
           bookingType: "train",
@@ -42,7 +56,9 @@ async function syncUserCancelledTrainRefundPayments(userId) {
         },
       },
       { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
+    ).catch((error) => {
+      if (error.code !== 11000) throw error;
+    });
   }));
 }
 
@@ -63,8 +79,22 @@ export const getRefundTransactions = async (req, res) => {
 
     await syncUserCancelledTrainRefundPayments(req.user.id);
 
+    // Narrow to this user's refunds before any join, not after joining every
+    // payment in the collection.
+    const bookingIds = (await Promise.all([
+      Booking.find({ userId }).distinct("_id"),
+      SportBooking.find({ userId }).distinct("_id"),
+      TrainBooking.find({ userId: req.user.id }).distinct("_id"),
+    ])).flat();
+
     const [{ data = [], meta = [], stats = [], types = [] } = {}] =
       await Payment.aggregate([
+        {
+          $match: {
+            bookingId: { $in: bookingIds },
+            status: { $in: ["refunded", "refund_initiated"] },
+          },
+        },
         {
           $lookup: {
             from: "bookings",
@@ -119,17 +149,6 @@ export const getRefundTransactions = async (req, res) => {
         { $unwind: { path: "$trainDoc", preserveNullAndEmptyArrays: true } },
         {
           $addFields: {
-            bookingUserIdString: { $toString: "$booking.userId" },
-          },
-        },
-        {
-          $match: {
-            status: { $in: ["refunded", "refund_initiated"] },
-            bookingUserIdString: userId,
-          },
-        },
-        {
-          $addFields: {
             itemObjectId: {
               $convert: {
                 input: "$booking.itemId",
@@ -155,7 +174,7 @@ export const getRefundTransactions = async (req, res) => {
             localField: "itemObjectId",
             foreignField: "_id",
             as: "eventDoc",
-            pipeline: [{ $project: { title: 1, venue: 1, city: 1, imageUrl: 1 } }],
+            pipeline: [{ $project: { title: 1, venue: 1, city: 1, bannerImage: 1 } }],
           },
         },
         {
@@ -208,7 +227,18 @@ export const getRefundTransactions = async (req, res) => {
                 },
               ],
             },
-            refundAmount: { $ifNull: ["$walletRefund.amount", { $ifNull: ["$amount", { $ifNull: ["$booking.amount", { $ifNull: ["$booking.totalPrice", 0] }] }] }] },
+            refundAmount: {
+              $ifNull: [
+                "$walletRefund.amount",
+                {
+                  $ifNull: [
+                    // Pending train refunds will be paid at the stored 75% amount.
+                    { $cond: [{ $eq: ["$status", "refund_initiated"] }, "$trainBooking.cancellationDetails.refundAmount", null] },
+                    { $ifNull: ["$amount", { $ifNull: ["$booking.amount", { $ifNull: ["$booking.totalPrice", 0] }] }] },
+                  ],
+                },
+              ],
+            },
             refundDate: { $ifNull: ["$walletRefund.createdAt", "$updatedAt", "$createdAt"] },
             bookingDate: { $ifNull: ["$booking.date", { $ifNull: ["$booking.schedule.date", "$booking.journeyDate"] }] },
             bookingSlot: { $ifNull: ["$booking.slot", { $ifNull: ["$booking.schedule.time", "$trainDoc.departureTime"] }] },
@@ -339,7 +369,7 @@ export const getRefundTransactions = async (req, res) => {
               $switch: {
                 branches: [
                   { case: { $eq: ["$bookingType", "train"] }, then: "$trainDoc.imageUrl" },
-                  { case: { $eq: ["$bookingType", "event"] }, then: "$eventDoc.imageUrl" },
+                  { case: { $eq: ["$bookingType", "event"] }, then: "$eventDoc.bannerImage" },
                   { case: { $eq: ["$bookingType", "gaming"] }, then: "$gamingDoc.imageUrl" },
                 ],
                 default: "$movieDoc.imageUrl",

@@ -9,6 +9,72 @@ import Train from "../../trains/models/Train.js";
 import Payment from "../../movies/models/Payment.js";
 import UserCoupon from "../../offers/model/UserCoupon.js";
 import User from "../../user/model/User.js";
+import Event from "../../event/models/Event.js";
+import Subscription from "../../subscription/model/Subscription.js";
+import { WalletTransaction } from "../../wallet/model/WalletTransaction.js";
+import { getSales, toEventView } from "../../event/services/event.service.js";
+
+/** One query for many ids (replaces a findById per booking); bad ids are ignored. */
+async function loadByIds(Model, ids, select) {
+  const valid = [...new Set(ids.filter(Boolean).map(String))].filter((id) => mongoose.Types.ObjectId.isValid(id));
+  if (!valid.length) return new Map();
+  const docs = await Model.find({ _id: { $in: valid } }).select(select).lean();
+  return new Map(docs.map((d) => [String(d._id), d]));
+}
+
+/**
+ * Payments do not store a userId; they belong to a user through their booking or subscription.
+ * (The refunds page resolves them the same way.)
+ */
+async function userPaymentFilter(stringId) {
+  const asObjectId = mongoose.Types.ObjectId.isValid(stringId) ? new mongoose.Types.ObjectId(stringId) : null;
+  const [movieIds, sportIds, subscriptionIds] = await Promise.all([
+    MovieBooking.find({ userId: stringId }).distinct("_id"),
+    SportBooking.find({ userId: stringId }).distinct("_id"),
+    Subscription.find({ userId: asObjectId || stringId }).distinct("_id"),
+  ]);
+  return {
+    $or: [
+      { bookingId: { $in: [...movieIds, ...sportIds] } },
+      { subscriptionId: { $in: subscriptionIds } },
+    ],
+  };
+}
+
+const WALLET_SOURCE_LABEL = {
+  topup: "Wallet top-up",
+  reward_bonus: "Reward bonus",
+  booking_payment: "Paid for a booking from wallet",
+  subscription: "Paid for EpicShow Pro from wallet",
+  refund: "Refund credited to wallet",
+  admin_adjustment: "Adjustment by EpicShow",
+  split_share: "Split payment share",
+  referral: "Referral bonus",
+};
+
+/** Latest wallet movements (money in / out), newest first. */
+async function getWalletActivity(stringId, { source = null, limit = 6 } = {}) {
+  if (!mongoose.Types.ObjectId.isValid(stringId)) return [];
+  const filter = { user: new mongoose.Types.ObjectId(stringId), status: "success" };
+  if (source) filter.source = source;
+  const rows = await WalletTransaction.find(filter)
+    .sort({ createdAt: -1 })
+    .limit(limit)
+    .select("type source amount balanceAfter note createdAt")
+    .lean();
+  return rows.map((t) => ({
+    what: WALLET_SOURCE_LABEL[t.source] || t.source,
+    direction: t.type === "credit" ? "money in" : "money out",
+    amount: `₹${t.amount}`,
+    balanceAfter: `₹${t.balanceAfter}`,
+    date: t.createdAt ? new Date(t.createdAt).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }) : "",
+  }));
+}
+
+const clip = (text, max = 220) => {
+  const value = String(text || "").replace(/\s+/g, " ").trim();
+  return value.length > max ? value.slice(0, max - 1).trimEnd() + "…" : value;
+};
 
 /**
  * Retrieve recent bookings strictly scoped to the authenticated user ID
@@ -41,7 +107,7 @@ export async function getUserBookings(userId, category = null, limit = 5) {
     if (!catLower || catLower === "movie" || catLower === "movies" || catLower === "all") {
       const movieQuery = {
         userId: stringId,
-        $or: [{ showType: "movie" }, { showType: { $ne: "gaming" } }, { showType: { $exists: false } }],
+        $or: [{ showType: "movie" }, { showType: { $nin: ["gaming", "event"] } }, { showType: { $exists: false } }],
       };
 
       const movieBookings = await MovieBooking.find(movieQuery)
@@ -49,20 +115,15 @@ export async function getUserBookings(userId, category = null, limit = 5) {
         .limit(limit)
         .lean();
 
+      const movieDocs = await loadByIds(Movie, movieBookings.map((b) => b.itemId), "name title genre language");
       enrichedMovieBookings = await Promise.all(
         movieBookings.map(async (b) => {
           let title = "Movie Ticket";
           let details = "";
-          if (b.itemId) {
-            try {
-              const movieDoc = await Movie.findById(b.itemId).select("name title genre language").lean();
-              if (movieDoc) {
-                title = movieDoc.name || movieDoc.title || title;
-                details = `${Array.isArray(movieDoc.genre) ? movieDoc.genre.join(", ") : movieDoc.genre || ""} (${movieDoc.language || "EN"})`;
-              }
-            } catch {
-              // Ignore invalid ObjectId cast
-            }
+          const movieDoc = b.itemId ? movieDocs.get(String(b.itemId)) : null;
+          if (movieDoc) {
+            title = movieDoc.name || movieDoc.title || title;
+            details = `${Array.isArray(movieDoc.genre) ? movieDoc.genre.join(", ") : movieDoc.genre || ""} (${movieDoc.language || "EN"})`;
           }
           return {
             category: "movie",
@@ -83,7 +144,8 @@ export async function getUserBookings(userId, category = null, limit = 5) {
     }
 
     // 2. Train bookings
-    if (!catLower || catLower === "train" || catLower === "trains" || catLower === "all") {
+    if (false) {
+      // Train bookings are intentionally left out of Epic AI
       try {
         const userQuery = mongoose.Types.ObjectId.isValid(stringId)
           ? { $or: [{ userId: new mongoose.Types.ObjectId(stringId) }, { userId: stringId }] }
@@ -155,20 +217,15 @@ export async function getUserBookings(userId, category = null, limit = 5) {
           .limit(limit)
           .lean();
 
+        const gameDocs = await loadByIds(Gaming, gamingBookings.map((b) => b.itemId), "title venue city");
         formattedGamingBookings = await Promise.all(
           gamingBookings.map(async (gb) => {
             let title = "VR & Gaming Lounge Pass";
             let venue = "Gaming Lounge";
-            if (gb.itemId) {
-              try {
-                const gameDoc = await Gaming.findById(gb.itemId).select("title venue city").lean();
-                if (gameDoc) {
-                  title = gameDoc.title || title;
-                  venue = gameDoc.venue ? `${gameDoc.venue}, ${gameDoc.city || ""}` : venue;
-                }
-              } catch {
-                // Ignore invalid ObjectId cast
-              }
+            const gameDoc = gb.itemId ? gameDocs.get(String(gb.itemId)) : null;
+            if (gameDoc) {
+              title = gameDoc.title || title;
+              venue = gameDoc.venue ? `${gameDoc.venue}, ${gameDoc.city || ""}` : venue;
             }
             return {
               category: "gaming",
@@ -190,7 +247,40 @@ export async function getUserBookings(userId, category = null, limit = 5) {
       }
     }
 
+    // 5. Event bookings
+    let formattedEventBookings = [];
+    if (!catLower || catLower === "event" || catLower === "events" || catLower === "all") {
+      try {
+        const eventBookings = await MovieBooking.find({ userId: stringId, showType: "event" })
+          .sort({ createdAt: -1 })
+          .limit(limit)
+          .lean();
+        const eventDocs = await loadByIds(Event, eventBookings.map((b) => b.itemId), "title venue city category");
+        formattedEventBookings = eventBookings.map((eb) => {
+          const doc = eb.itemId ? eventDocs.get(String(eb.itemId)) : null;
+          return {
+            category: "event",
+            categoryLabel: "Event Ticket",
+            bookingId: String(eb._id),
+            title: doc?.title || "Event Ticket",
+            venue: doc ? `${doc.venue}, ${doc.city}` : "",
+            date: eb.date || "Event Day",
+            slot: eb.slot || "",
+            seats: Array.isArray(eb.tickets) && eb.tickets.length
+              ? eb.tickets.map((t) => `${t.quantity} x ${t.name}`).join(", ")
+              : eb.seatIds?.length ? eb.seatIds.join(", ") : "Entry pass",
+            amount: eb.amount ? `₹${eb.amount}` : "Paid",
+            status: eb.status === "paid" ? "Confirmed" : eb.status || "Confirmed",
+            createdAt: eb.createdAt,
+          };
+        });
+      } catch (eventErr) {
+        console.warn("[User AI Mongo] Error querying event bookings:", eventErr.message);
+      }
+    }
+
     const combined = [
+      ...formattedEventBookings,
       ...enrichedMovieBookings,
       ...formattedTrainBookings,
       ...formattedSportBookings,
@@ -232,8 +322,7 @@ export async function getUserRefundStatus(userId) {
     const stringId = String(userId);
 
     const refundPayments = await Payment.find({
-      userId: stringId,
-      status: { $in: ["refunded", "refund_initiated"] },
+      $and: [await userPaymentFilter(stringId), { status: { $in: ["refunded", "refund_initiated"] } }],
     })
       .sort({ updatedAt: -1 })
       .limit(5)
@@ -244,15 +333,19 @@ export async function getUserRefundStatus(userId) {
       title: p.title || "Booking Refund",
       details: p.details,
       amount: p.amount ? `₹${p.amount}` : "N/A",
-      status: p.status === "refunded" ? "Completed / Credited" : "In Progress (1-3 business days)",
+      status: p.status === "refunded" ? "Completed - credited to EpicShow Wallet" : "Pending approval - will be credited to EpicShow Wallet once approved",
       refundId: p.refundId || undefined,
       date: p.updatedAt ? new Date(p.updatedAt).toLocaleDateString("en-IN") : "Recent",
     }));
+
+    const walletRefundCredits = await getWalletActivity(stringId, { source: "refund", limit: 5 });
 
     return {
       authenticated: true,
       count: refunds.length,
       refunds,
+      // Refunds already received in the wallet (the money trail), newest first
+      walletRefundCredits,
     };
   } catch (error) {
     console.error("[User AI Mongo] getUserRefundStatus error:", error.message);
@@ -354,6 +447,7 @@ export async function getUserProfileAndWallet(userId) {
       formattedWalletBalance: `₹${userDoc.walletBalance ?? 0}`,
       rewardPoints: userDoc.rewardPoints ?? 0,
       status: userDoc.status || "Active",
+      recentWalletActivity: await getWalletActivity(stringId, { limit: 5 }),
     };
   } catch (error) {
     console.error("[User AI Mongo] getUserProfileAndWallet error:", error.message);
@@ -412,9 +506,12 @@ export async function searchMoviesInDb({
     // 2. Specific search term / particular movie filter
     if (query && typeof query === "string" && query.trim()) {
       const cleanQuery = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").trim();
+      // Titles match whatever punctuation the user typed: "spiderman", "Spider-Man", "Spider Man:"
+      const letters = [...query.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "")];
+      const titlePattern =
+        letters.length >= 3 && letters.length <= 40 ? letters.join("[^a-zA-Z0-9]*") : cleanQuery;
       const searchOr = [
-        { name: { $regex: cleanQuery, $options: "i" } },
-        { description: { $regex: cleanQuery, $options: "i" } },
+        { name: { $regex: titlePattern, $options: "i" } },
         { genre: { $regex: cleanQuery, $options: "i" } },
         { language: { $regex: cleanQuery, $options: "i" } },
       ];
@@ -458,7 +555,7 @@ export async function searchMoviesInDb({
           ? new Date(m.releaseDate).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" })
           : "Now Showing",
         isUpcoming: Boolean(m.releaseDate && new Date(m.releaseDate) > now),
-        description: m.description || "",
+        description: clip(m.description),
       };
     });
 
@@ -634,7 +731,7 @@ export async function searchGamingInDb({ query = null, limit = 5 } = {}) {
         availableSeats: g.availableSeats ?? g.totalSeats ?? 0,
         totalSeats: g.totalSeats ?? 0,
         organizer: g.organizer || "EpicShow Gaming",
-        description: g.description || "",
+        description: clip(g.description),
       };
     });
 
@@ -753,4 +850,114 @@ export async function searchTrainsInDb({
  */
 export async function getUpcomingCatalog(category = "movies", limit = 3, sortBy = "latest") {
   return searchMoviesInDb({ type: "playing", limit, sortBy });
+}
+
+/**
+ * Search live events (approved, upcoming by default) with real ticket types, prices and availability.
+ * @param {object} options
+ * @param {string|null} options.query
+ * @param {string|null} options.category
+ * @param {boolean} options.includePast
+ * @param {number} options.limit
+ */
+export async function searchEventsInDb({ query = null, category = null, includePast = false, limit = 4 } = {}) {
+  try {
+    if (mongoose.connection.readyState !== 1) {
+      return { found: false, count: 0, items: [], message: "Database not connected." };
+    }
+
+    const filter = { status: "approved" };
+    if (!includePast) filter.startDateTime = { $gt: new Date() };
+    if (category) filter.category = category;
+    if (query && String(query).trim()) {
+      const clean = String(query).replace(/[.*+?^${}()|[\]\\]/g, "\\$&").trim();
+      filter.$or = [
+        { title: { $regex: clean, $options: "i" } },
+        { city: { $regex: clean, $options: "i" } },
+        { venue: { $regex: clean, $options: "i" } },
+        { category: { $regex: clean, $options: "i" } },
+        { tags: { $regex: clean, $options: "i" } },
+      ];
+    }
+
+    const docs = await Event.find(filter).sort({ startDateTime: 1 }).limit(limit).lean();
+    if (!docs.length) {
+      return {
+        found: false,
+        query,
+        count: 0,
+        items: [],
+        message: query || category
+          ? `No ${includePast ? "" : "upcoming "}events matching "${query || category}" were found in EpicShow's database.`
+          : "There are no upcoming events in the database right now.",
+      };
+    }
+
+    const sales = await getSales(docs.map((d) => d._id));
+    const items = docs.map((doc) => {
+      const view = toEventView(doc, sales);
+      return {
+        id: String(doc._id),
+        title: view.title,
+        category: view.category,
+        city: view.city,
+        venue: view.venue,
+        date: view.date,
+        time: view.slot,
+        startsAt: doc.startDateTime ? new Date(doc.startDateTime).toISOString() : "",
+        bookable: view.bookable,
+        fromPrice: view.price ? `₹${view.price}` : "Free",
+        ticketsLeft: view.availableSeats,
+        ticketTypes: view.ticketTypes.map((t) => ({
+          name: t.name,
+          price: t.price ? `₹${t.price}` : "Free",
+          left: t.availableSeats,
+        })),
+        organizer: view.organizerName || "",
+        ageLimit: view.ageLimit || "",
+        language: view.language || "",
+        description: clip(view.description),
+      };
+    });
+
+    return { found: true, query, count: items.length, items };
+  } catch (error) {
+    console.error("[User AI Mongo] searchEventsInDb error:", error.message);
+    return { found: false, count: 0, items: [], error: error.message };
+  }
+}
+
+/**
+ * Recent payments of the logged-in user (successful, failed, refunded).
+ */
+export async function getUserPayments(userId, limit = 5) {
+  if (!userId) {
+    return { authenticated: false, message: "User is not logged in. Tell the user to log in to view their payments." };
+  }
+  try {
+    const stringId = String(userId);
+    const payments = await Payment.find(await userPaymentFilter(stringId))
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .select("paymentId title details amount method status createdAt paymentFor")
+      .lean();
+    const label = { success: "Paid", failed: "Failed", refunded: "Refunded to wallet", refund_initiated: "Refund pending approval" };
+    return {
+      authenticated: true,
+      count: payments.length,
+      // Wallet debits/credits too, so payments made from the wallet always show up
+      walletActivity: await getWalletActivity(stringId, { limit: 5 }),
+      payments: payments.map((p) => ({
+        paymentId: p.paymentId,
+        for: p.paymentFor === "subscription" ? "EpicShow Pro subscription" : p.title || "Booking",
+        amount: `₹${p.amount}`,
+        method: p.method || "online",
+        status: label[p.status] || p.status,
+        date: p.createdAt ? new Date(p.createdAt).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }) : "",
+      })),
+    };
+  } catch (error) {
+    console.error("[User AI Mongo] getUserPayments error:", error.message);
+    return { authenticated: true, error: "Could not retrieve payments right now.", payments: [] };
+  }
 }

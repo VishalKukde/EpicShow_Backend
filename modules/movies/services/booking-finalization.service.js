@@ -9,6 +9,7 @@ import {
   buildPaymentIdempotencyLockKey,
   buildPaymentIdempotencyResultKey,
   buildShowId,
+  getShowIdVariants,
   normalizeString,
   toIdString,
 } from "../utils/show.utils.js";
@@ -31,7 +32,7 @@ export const resolveBookingShowId = (booking = {}) =>
 
 export const findBookedSeats = async ({ showId, seatIds = [], session = null }) => {
   const query = BookedSeat.find({
-    showId,
+    showId: { $in: getShowIdVariants(showId) },
     seatId: { $in: seatIds },
   }).select("seatId");
 

@@ -2,6 +2,18 @@ import jwt from "jsonwebtoken";
 import User from "../../user/model/User.js";
 import { streamChatResponse } from "../services/userAi.service.js";
 
+// Short-lived cache so a chat of several messages does not hit the users collection every time
+const USER_CACHE_MS = 60_000;
+const userCache = new Map();
+async function loadUser(id) {
+  const hit = userCache.get(String(id));
+  if (hit && hit.expires > Date.now()) return hit.user;
+  const user = await User.findById(id).select("name email membership").lean();
+  if (userCache.size > 500) userCache.delete(userCache.keys().next().value);
+  userCache.set(String(id), { user: user || null, expires: Date.now() + USER_CACHE_MS });
+  return user || null;
+}
+
 /**
  * Optional authentication middleware:
  * Attaches req.user if a valid token is present; proceeds as guest (req.user = null) otherwise.
@@ -23,8 +35,7 @@ export async function optionalAuth(req, res, next) {
   try {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
     if (decoded?.id) {
-      const user = await User.findById(decoded.id).select("-password").lean();
-      req.user = user || null;
+      req.user = await loadUser(decoded.id);
     }
   } catch {
     // If access token is expired, try refresh token if present
@@ -33,8 +44,7 @@ export async function optionalAuth(req, res, next) {
       try {
         const decodedRefresh = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET);
         if (decodedRefresh?.id) {
-          const user = await User.findById(decodedRefresh.id).select("-password").lean();
-          req.user = user || null;
+          req.user = await loadUser(decodedRefresh.id);
         }
       } catch {
         req.user = null;

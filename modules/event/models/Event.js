@@ -18,6 +18,16 @@ export const EVENT_STATUSES = [
 ]
 const ticketTypeSchema = new Schema(
   {
+    // Stable id used to count sales, so a ticket type can be renamed.
+    key: {
+      type: String,
+      default: "",
+    },
+    description: {
+      type: String,
+      default: "",
+      trim: true,
+    },
     name: {
       type: String,
       required: true,
@@ -137,6 +147,16 @@ const eventSchema = new Schema(
       type: [String],
       default: [],
     },
+
+    organizerName: { type: String, default: "", trim: true },
+    language: { type: String, default: "", trim: true },
+    ageLimit: { type: String, default: "", trim: true },
+    lineup: { type: [String], default: [] },
+    faqs: {
+      type: [{ _id: false, question: String, answer: String }],
+      default: [],
+    },
+    bookingOpen: { type: Boolean, default: true },
 
     isFeatured: {
       type: Boolean,

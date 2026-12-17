@@ -19,14 +19,25 @@ import {
   startAdminTotpSetup,
 } from "../controller/admin-auth.controller.js";
 import { adminAuthThrottle } from "../middleware/adminThrottle.middleware.js";
+import {
+  loginAccountLimiter,
+  loginIpLimiter,
+  registerLimiter,
+  forgotPasswordEmailLimiter,
+  forgotPasswordIpLimiter,
+  resetPasswordLimiter,
+} from "../../../middleware/rateLimit.middleware.js";
+import { forgotPassword, resetPassword } from "../controller/password-reset.controller.js";
 
-router.post("/register", register);
-router.post("/login", login);
+router.post("/register", registerLimiter, register);
+router.post("/login", loginIpLimiter, loginAccountLimiter, login);
+router.post("/forgot-password", forgotPasswordIpLimiter, forgotPasswordEmailLimiter, forgotPassword);
+router.post("/reset-password", resetPasswordLimiter, resetPassword);
 
 // Admin sign-in: email + password + authenticator code, all required.
-router.post("/admin/login", adminAuthThrottle, adminLogin);
-router.post("/admin/totp/setup", adminAuthThrottle, startAdminTotpSetup);
-router.post("/admin/totp/activate", adminAuthThrottle, activateAdminTotp);
+router.post("/admin/login", loginIpLimiter, adminAuthThrottle, adminLogin);
+router.post("/admin/totp/setup", loginIpLimiter, adminAuthThrottle, startAdminTotpSetup);
+router.post("/admin/totp/activate", loginIpLimiter, adminAuthThrottle, activateAdminTotp);
 
 // Managed from the admin's own security page, so these need a live session.
 router.get("/admin/totp/status", requireAccessToken, getAdminTotpStatus);

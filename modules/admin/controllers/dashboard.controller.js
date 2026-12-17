@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import Booking from "../../movies/models/Booking.js";
 import Payment from "../../movies/models/Payment.js";
 import SportBooking from "../../sports/models/Booking.js";
@@ -9,7 +10,7 @@ import User from "../../user/model/User.js";
 import { WalletTransaction } from "../../wallet/model/WalletTransaction.js";
 import Notification from "../../notifications/model/Notification.js";
 import { emitUserNotification } from "../../chat/socket/chat.socket.js";
-import { razorpay } from "../../../config/razorpay.js";
+import { emitAppEvent } from "../../../utils/appEvents.js";
 
 const TYPE_CONFIG = {
   movies: {
@@ -83,6 +84,8 @@ const PAYMENT_STATUS_OPTIONS = ["paid", "failed", "refunded", "refund_initiated"
 const PAYMENT_METHOD_OPTIONS = ["upi", "card", "wallet", "netbanking"];
 const BOOKING_TYPE_OPTIONS = ["movie", "event", "gaming", "sports", "train"];
 const TIME_RANGES = new Set(["today", "7d", "30d", "90d"]);
+/** A payment can only be refunded if money was actually taken and not yet returned. */
+const REFUNDABLE_STATUSES = ["success", "refund_initiated"];
 
 function requireAdmin(req, res) {
   if (req.user?.role !== "admin") {
@@ -406,7 +409,7 @@ function ordersBasePipeline() {
       $addFields: {
         paymentStatus: {
           $cond: [
-            { $and: [{ $eq: ["$booking.status", "cancelled"] }, { $ne: ["$status", "refunded"] }] },
+            { $and: [{ $eq: ["$booking.status", "cancelled"] }, { $in: ["$status", REFUNDABLE_STATUSES] }] },
             "refund_initiated",
             {
               $cond: [
@@ -445,7 +448,20 @@ function ordersBasePipeline() {
           ],
         },
         ticketCount: { $size: { $ifNull: ["$booking.seatIds", { $ifNull: ["$booking.seats", []] }] } },
-        totalAmount: { $ifNull: ["$amount", { $ifNull: ["$booking.amount", { $ifNull: ["$booking.totalPrice", 0] }] }] },
+        // A cancelled train is refunded at the stored (75%) amount, so show that.
+        totalAmount: {
+          $cond: [
+            {
+              $and: [
+                { $eq: ["$trainBooking.status", "cancelled"] },
+                { $ne: ["$status", "failed"] },
+                { $gt: ["$trainBooking.cancellationDetails.refundAmount", null] },
+              ],
+            },
+            "$trainBooking.cancellationDetails.refundAmount",
+            { $ifNull: ["$amount", { $ifNull: ["$booking.amount", { $ifNull: ["$booking.totalPrice", 0] }] }] },
+          ],
+        },
         paymentMethod: { $ifNull: ["$method", "wallet"] },
         createdDate: "$createdAt",
         settledDate: "$updatedAt",
@@ -570,13 +586,19 @@ async function syncCancelledTrainRefundPayments() {
   const cancelledTrainBookings = await TrainBooking.find({
     status: "cancelled",
     "payment.transactionId": { $nin: [null, ""] },
+    "payment.status": "success",
   })
     .populate("trainId", "trainName trainNumber fromStation toStation")
     .limit(100);
 
+  const refundedIds = await Payment.find({
+    bookingId: { $in: cancelledTrainBookings.map((booking) => booking._id) },
+    status: "refunded",
+  }).distinct("bookingId");
+  const refunded = new Set(refundedIds.map(String));
+
   await Promise.all(cancelledTrainBookings.map(async (booking) => {
-    const existingPayment = await Payment.findOne({ bookingId: booking._id });
-    if (existingPayment?.status === "refunded") return;
+    if (refunded.has(String(booking._id))) return;
 
     const train = booking.trainId || {};
     const title = train?.trainName
@@ -586,8 +608,14 @@ async function syncCancelledTrainRefundPayments() {
       ? `${train.fromStation} to ${train.toStation}`
       : "Train journey";
 
+    // The status filter stops a refund that completed a moment ago from being
+    // reopened; the upsert then hits the unique paymentId and is ignored.
     await Payment.findOneAndUpdate(
-      { bookingId: booking._id },
+      {
+        bookingId: booking._id,
+        paymentId: booking.payment.transactionId,
+        status: { $ne: "refunded" },
+      },
       {
         $set: {
           bookingType: "train",
@@ -605,7 +633,9 @@ async function syncCancelledTrainRefundPayments() {
         },
       },
       { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
+    ).catch((error) => {
+      if (error.code !== 11000) throw error;
+    });
   }));
 }
 
@@ -736,6 +766,65 @@ async function typeStats(type, dateMatch = {}) {
   };
 }
 
+const ANALYTICS_LIMIT = 20000;
+
+// One compact row per booking for the dashboard charts. No customer details.
+export async function loadBookingFacts(dateMatch = {}) {
+  const matchStage = Object.keys(dateMatch).length > 0 ? [{ $match: dateMatch }] : [];
+  const perType = await Promise.all(
+    ["movies", "sports", "events", "gaming"].map(async (type) => { // trains are hidden from the dashboard
+      const pipeline = type === "sports"
+        ? sportBasePipeline()
+        : type === "trains"
+          ? trainBasePipeline()
+          : [{ $match: TYPE_CONFIG[type].match }, ...baseBookingPipeline(TYPE_CONFIG[type])];
+      const collection = type === "sports" ? SportBooking : type === "trains" ? TrainBooking : TYPE_CONFIG[type].collection;
+      const rows = await collection.aggregate([
+        ...matchStage,
+        { $sort: { createdAt: -1 } },
+        { $limit: ANALYTICS_LIMIT },
+        ...pipeline,
+        { $project: { title: 1, theater: 1, status: 1, saleAmount: 1, ticketCount: 1, createdAt: 1 } },
+      ]);
+      return rows.map((row) => ({ ...row, category: type }));
+    })
+  );
+  const rows = perType.flat();
+
+  const payments = await Payment.find({ bookingId: { $in: rows.map((row) => row._id) } })
+    .select("bookingId method")
+    .lean();
+  const methods = new Map(payments.map((item) => [String(item.bookingId), item.method]));
+
+  return rows.map((row) => ({
+    category: row.category,
+    status: row.status || "pending",
+    venue: row.theater || "Venue TBD",
+    title: row.title || "Untitled",
+    method: methods.get(String(row._id)) || "",
+    amount: money(row.saleAmount),
+    tickets: row.ticketCount || 0,
+    createdAt: row.createdAt || null,
+  }));
+}
+
+export const getAdminAnalytics = async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+
+  try {
+    const start = new Date(String(req.query.startDate || ""));
+    const end = new Date(String(req.query.endDate || ""));
+    const dateMatch = Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())
+      ? {}
+      : { createdAt: { $gte: start, $lte: end } };
+
+    res.json({ success: true, data: await loadBookingFacts(dateMatch) });
+  } catch (error) {
+    console.error("Admin analytics error:", error);
+    res.status(500).json({ success: false, message: "Failed to load analytics" });
+  }
+};
+
 export const getAdminDashboard = async (req, res) => {
   if (!requireAdmin(req, res)) return;
 
@@ -757,25 +846,20 @@ export const getAdminDashboard = async (req, res) => {
       eventStats,
       gamingStats,
       sportStats,
-      trainStats,
       activeEvents,
       activeGaming,
-      activeTrains,
       movieVenues,
       sportVenues,
       totalUsers,
       bookingOrderStats,
       sportOrderStats,
-      trainOrderStats,
     ] = await Promise.all([
       typeStats("movies", dateMatch),
       typeStats("events", dateMatch),
       typeStats("gaming", dateMatch),
       typeStats("sports", dateMatch),
-      typeStats("trains", dateMatch),
       Event.countDocuments({ endDateTime: { $gte: new Date() } }),
       Gaming.countDocuments({ endDateTime: { $gte: new Date() } }),
-      Train.countDocuments({ isActive: true }),
       Booking.distinct("cinemaId", { showType: "movie", cinemaId: { $nin: [null, ""] } }),
       SportBooking.distinct("venue.id", { "venue.id": { $nin: [null, ""] } }),
       User.aggregate([
@@ -791,7 +875,6 @@ export const getAdminDashboard = async (req, res) => {
       ]),
       orderOutcomeStats(Booking, { showType: { $in: ["movie", "event", "gaming"] } }, dateMatch),
       orderOutcomeStats(SportBooking, {}, dateMatch),
-      orderOutcomeStats(TrainBooking, {}, dateMatch),
     ]);
 
     const categories = [
@@ -799,13 +882,12 @@ export const getAdminDashboard = async (req, res) => {
       { type: "sports", label: "Sports", ...sportStats },
       { type: "events", label: "Events", ...eventStats },
       { type: "gaming", label: "Gaming", ...gamingStats },
-      { type: "trains", label: "Trains", ...trainStats },
     ];
 
     const totalBookings = categories.reduce((sum, item) => sum + item.totalBookings, 0);
     const revenue = categories.reduce((sum, item) => sum + item.totalSales, 0);
     const pendingRefunds = categories.reduce((sum, item) => sum + (item.refunds || 0), 0);
-    const orderSources = [bookingOrderStats, sportOrderStats, trainOrderStats];
+    const orderSources = [bookingOrderStats, sportOrderStats];
     const orders = orderSources.reduce(
       (acc, item) => ({
         totalOrders: acc.totalOrders + item.totalOrders,
@@ -856,11 +938,13 @@ export const getAdminDashboard = async (req, res) => {
       ]);
     };
 
-    const [monthlyPaymentAgg, movieM, sportM, gamingM, trainM] = await Promise.all([
+    const [monthlyPaymentAgg, movieM, sportM, gamingM, eventM] = await Promise.all([
       Payment.aggregate([
         {
           $match: {
             createdAt: { $gte: yearStart, $lt: nextYearStart },
+            bookingType: { $nin: ["train", "trains"] },
+            showType: { $nin: ["train", "trains"] },
           },
         },
         {
@@ -898,7 +982,7 @@ export const getAdminDashboard = async (req, res) => {
       getMonthlyCategory(Booking, "createdAt", { showType: "movie", status: { $nin: ["cancelled", "failed", "expired"] } }),
       getMonthlyCategory(SportBooking, "createdAt", { status: { $nin: ["cancelled", "failed"] } }),
       getMonthlyCategory(Booking, "createdAt", { showType: "gaming", status: { $nin: ["cancelled", "failed"] } }),
-      getMonthlyCategory(TrainBooking, "createdAt", { status: { $nin: ["cancelled", "failed"] } }),
+      getMonthlyCategory(Booking, "createdAt", { showType: "event", status: { $nin: ["cancelled", "failed"] } }),
     ]);
 
     const monthlyRevenue = Array.from({ length: 12 }, (_, index) => {
@@ -907,10 +991,10 @@ export const getAdminDashboard = async (req, res) => {
       const mM = movieM.find((item) => item._id === month) || {};
       const sM = sportM.find((item) => item._id === month) || {};
       const gM = gamingM.find((item) => item._id === month) || {};
-      const tM = trainM.find((item) => item._id === month) || {};
+      const eM = eventM.find((item) => item._id === month) || {};
 
-      const catSales = (mM.sales || 0) + (sM.sales || 0) + (gM.sales || 0) + (tM.sales || 0);
-      const catCount = (mM.count || 0) + (sM.count || 0) + (gM.count || 0) + (tM.count || 0);
+      const catSales = (mM.sales || 0) + (sM.sales || 0) + (gM.sales || 0) + (eM.sales || 0);
+      const catCount = (mM.count || 0) + (sM.count || 0) + (gM.count || 0) + (eM.count || 0);
 
       const paidRev = p.paidAmount || catSales;
       const paidCnt = p.paidCount || catCount;
@@ -928,7 +1012,7 @@ export const getAdminDashboard = async (req, res) => {
           movies: { sales: money(mM.sales || 0), count: mM.count || 0 },
           sports: { sales: money(sM.sales || 0), count: sM.count || 0 },
           gaming: { sales: money(gM.sales || 0), count: gM.count || 0 },
-          trains: { sales: money(tM.sales || 0), count: tM.count || 0 },
+          events: { sales: money(eM.sales || 0), count: eM.count || 0 },
         },
       };
     });
@@ -940,7 +1024,7 @@ export const getAdminDashboard = async (req, res) => {
           totalBookings,
           revenue,
           pendingRefunds,
-          activeVenues: activeEvents + activeGaming + activeTrains + movieVenues.length + sportVenues.length,
+          activeVenues: activeEvents + activeGaming + movieVenues.length + sportVenues.length,
           totalUsers: usersObj.totalUsers || 0,
           freeUsers: usersObj.freeUsers || 0,
           proUsers: usersObj.proUsers || 0,
@@ -1381,6 +1465,14 @@ export const getAdminUsers = async (req, res) => {
   }
 };
 
+function refundError(message, statusCode) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+/**
+ * Refunds go to the user's wallet only, whatever the payment method was.
+ * Nothing is ever sent back through the payment gateway.
+ */
 export const refundAdminOrder = async (req, res) => {
   if (!requireAdmin(req, res)) return;
 
@@ -1394,40 +1486,63 @@ export const refundAdminOrder = async (req, res) => {
       return res.status(400).json({ success: false, message: "Order already refunded" });
     }
 
-    const refundAmount = Number(Number(payment.amount || 0).toFixed(2));
-    if (!Number.isFinite(refundAmount) || refundAmount <= 0) {
-      return res.status(400).json({ success: false, message: "Invalid refund amount" });
+    if (!REFUNDABLE_STATUSES.includes(payment.status)) {
+      return res.status(400).json({ success: false, message: "Only a successful payment can be refunded" });
     }
 
-    const booking =
-      (await Booking.findById(payment.bookingId).select("userId")) ||
-      (await SportBooking.findById(payment.bookingId).select("userId")) ||
-      (await TrainBooking.findById(payment.bookingId).select("userId cancellationDetails"));
+    // Movie, event and gaming bookings all live in the Booking collection.
+    const movieBooking = await Booking.findById(payment.bookingId).select("userId");
+    const sportBooking = movieBooking
+      ? null
+      : await SportBooking.findById(payment.bookingId).select("userId");
+    const trainBooking = movieBooking || sportBooking
+      ? null
+      : await TrainBooking.findById(payment.bookingId).select("userId status totalPrice cancellationDetails");
+    const booking = movieBooking || sportBooking || trainBooking;
 
     if (!booking?.userId) {
       return res.status(404).json({ success: false, message: "Booking user not found" });
     }
 
-    const isWalletPayment = payment.method === "wallet" || payment.signature === "wallet";
-    const refund = isWalletPayment
-      ? { id: `wallet_refund_${payment._id}_${Date.now()}` }
-      : await razorpay.payments.refund(payment.paymentId, {
-        amount: Math.round(refundAmount * 100),
-      });
+    // A cancelled train ticket returns the amount fixed at cancellation (75%).
+    const dueAmount = trainBooking?.status === "cancelled"
+      ? trainBooking.cancellationDetails?.refundAmount ?? Number(trainBooking.totalPrice || 0) * 0.75
+      : payment.amount;
+    const refundAmount = Number(Number(dueAmount || 0).toFixed(2));
+    if (!Number.isFinite(refundAmount) || refundAmount <= 0) {
+      return res.status(400).json({ success: false, message: "Invalid refund amount" });
+    }
 
+    const refundId = `wallet_refund_${payment._id}_${Date.now()}`;
     const session = await Payment.db.startSession();
     let walletBalance = 0;
     let notificationPayload = null;
 
     try {
       await session.withTransaction(async () => {
-        const lockedPayment = await Payment.findOne({
-          _id: payment._id,
-          status: { $ne: "refunded" },
+        // Claim first. Of two simultaneous requests only one can move the
+        // payment out of a refundable status; a later failure rolls it back.
+        const claimed = await Payment.findOneAndUpdate(
+          { _id: payment._id, status: { $in: REFUNDABLE_STATUSES } },
+          { $set: { status: "refunded", refundId } },
+          { new: true, session }
+        );
+
+        if (!claimed) {
+          throw refundError("Order already refunded", 400);
+        }
+
+        // The wallet ledger is the second guard, in case something set the
+        // payment status back after an earlier refund of this booking.
+        const earlierCredit = await WalletTransaction.exists({
+          user: booking.userId,
+          source: "refund",
+          type: "credit",
+          $or: [{ payment: payment._id }, { booking: payment.bookingId }],
         }).session(session);
 
-        if (!lockedPayment) {
-          throw new Error("Order already refunded");
+        if (earlierCredit) {
+          throw refundError("Order already refunded", 400);
         }
 
         const user = await User.findByIdAndUpdate(
@@ -1437,7 +1552,7 @@ export const refundAdminOrder = async (req, res) => {
         ).select("walletBalance");
 
         if (!user) {
-          throw new Error("User not found");
+          throw refundError("User not found", 404);
         }
 
         walletBalance = Number(user.walletBalance.toFixed(2));
@@ -1480,7 +1595,7 @@ export const refundAdminOrder = async (req, res) => {
                 metadata: {
                   bookingId: String(payment.bookingId),
                   paymentId: String(payment._id),
-                  refundId: refund.id,
+                  refundId,
                 },
                 dedupeKey,
               },
@@ -1501,10 +1616,6 @@ export const refundAdminOrder = async (req, res) => {
           createdAt: notification.createdAt,
         };
 
-        lockedPayment.refundId = refund.id;
-        lockedPayment.status = "refunded";
-        await lockedPayment.save({ session });
-
         await TrainBooking.findByIdAndUpdate(
           payment.bookingId,
           { $set: { "cancellationDetails.refundStatus": "processed" } },
@@ -1514,6 +1625,12 @@ export const refundAdminOrder = async (req, res) => {
     } finally {
       session.endSession();
     }
+
+    emitAppEvent("wallet:refunded", {
+      userId: String(booking.userId),
+      amount: refundAmount,
+      bookingId: String(payment.bookingId),
+    });
 
     if (notificationPayload) {
       emitUserNotification(booking.userId, notificationPayload);
@@ -1526,8 +1643,10 @@ export const refundAdminOrder = async (req, res) => {
     });
   } catch (error) {
     console.error("Admin refund error:", error);
-    const status = error.message === "Order already refunded" ? 400 : 500;
-    res.status(status).json({ success: false, message: error.message || "Failed to refund order" });
+    res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.statusCode ? error.message : "Failed to refund order",
+    });
   }
 };
 

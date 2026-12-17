@@ -1,7 +1,12 @@
 import { Resend } from "resend";
 
+// EMAIL_ENABLED=OFF in .env stops all outgoing email. Anything else, or unset, sends.
+const isEmailEnabled = () =>
+  !/^(off|false|0|no)$/i.test((process.env.EMAIL_ENABLED || "").trim());
+
 export async function sendPasswordChangedEmail({ to, name, changedAt }) {
   if (!to) return false;
+  if (!isEmailEnabled()) return false;
 
   const apiKey = process.env.RESEND_API_KEY;
   if (!apiKey) {
@@ -116,3 +121,29 @@ const result = await resend.emails.send({
     return false;
   }
 }
+
+// Generic sender for every other email. Returns false (never throws) when off or unconfigured.
+export async function sendEmail({ to, subject, html, attachments }) {
+  if (!to || !isEmailEnabled()) return false;
+  const apiKey = process.env.RESEND_API_KEY;
+  const from = process.env.EMAIL_FROM;
+  if (!apiKey || !from) {
+    console.error("sendEmail: RESEND_API_KEY or EMAIL_FROM is missing");
+    return false;
+  }
+  try {
+    const result = await new Resend(apiKey).emails.send({ from, to, subject, html, attachments });
+    if (result?.error) {
+      console.error("sendEmail: Resend API error", result.error);
+      return false;
+    }
+    return true;
+  } catch (error) {
+    console.error("sendEmail: failed", error);
+    return false;
+  }
+}
+
+// Escape user-supplied text before putting it in email HTML.
+export const escapeHtml = (value) =>
+  String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[c]);

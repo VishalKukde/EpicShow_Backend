@@ -11,6 +11,14 @@ import {
   listOfferCategories,
 } from "../data/offers.catalog.js";
 
+const usageLimitExpr = (operator) => ({
+  $expr: {
+    [operator]: [{ $ifNull: ["$usedCount", 0] }, { $ifNull: ["$usageLimit", 1000] }],
+  },
+});
+const USAGE_LIMIT_REACHED = usageLimitExpr("$gte");
+const USAGE_LIMIT_AVAILABLE = usageLimitExpr("$lt");
+
 const USER_COUPON_STATUS = {
   ACTIVE: "ACTIVE",
   USED: "USED",
@@ -47,7 +55,8 @@ const generateCandidateCode = (prefix) => {
   return `${safePrefix}${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
 };
 
-export const resolveCouponDefinition = async (couponId, code) => {
+// `byCode: false` resolves only an exact coupon id, never a typed-in code.
+export const resolveCouponDefinition = async (couponId, code, { byCode = true } = {}) => {
   const rawId = normalizeId(couponId);
   const rawCode = toUpperCode(code);
 
@@ -61,7 +70,7 @@ export const resolveCouponDefinition = async (couponId, code) => {
   if (!dbCoupon && rawCode) {
     dbCoupon = await Coupon.findOne({ code: rawCode }).lean();
   }
-  if (!dbCoupon && rawId) {
+  if (!dbCoupon && rawId && byCode) {
     dbCoupon = await Coupon.findOne({ code: rawId.toUpperCase() }).lean();
   }
 
@@ -244,7 +253,11 @@ export const collectCouponForUser = async (userId, couponId) => {
     throw createOfferError("Missing user id", 400);
   }
 
-  const couponDefinition = await resolveCouponDefinition(couponId);
+  // Collecting by code would let anyone claim coupons that were only allocated
+  // to specific users.
+  const couponDefinition = await resolveCouponDefinition(couponId, undefined, {
+    byCode: false,
+  });
   if (!couponDefinition) {
     throw createOfferError("Offer coupon not found", 404);
   }
@@ -456,6 +469,16 @@ export const resolveCouponApplication = async ({
     throw createOfferError("Coupon has expired", 400);
   }
 
+  if (
+    couponDefinition.isDbCoupon &&
+    (await applySession(
+      Coupon.exists({ _id: couponDefinition.mongoCouponId, ...USAGE_LIMIT_REACHED }),
+      session
+    ))
+  ) {
+    throw createOfferError("This coupon has reached its usage limit", 409);
+  }
+
   const normalizedBookingType = String(bookingType || "").trim().toLowerCase();
 
   if (
@@ -492,26 +515,30 @@ export const resolveCouponApplication = async ({
   };
 };
 
+// Accepts the collected coupon as `userCouponId` (or `couponId`). Pass `session`
+// so that a failed booking releases the coupon again.
 export const markCollectedCouponUsed = async ({
   userId,
+  userCouponId,
   couponId,
   bookingId,
   session,
 }) => {
-  if (!couponId) {
+  const requestedId = normalizeId(userCouponId || couponId);
+
+  if (!requestedId) {
     return null;
   }
 
   const normalizedUserId = normalizeId(userId);
-  const normalizedCouponId = normalizeId(couponId);
   const normalizedBookingId = normalizeId(bookingId);
 
   const orFilters = [];
-  if (mongoose.Types.ObjectId.isValid(normalizedCouponId)) {
-    orFilters.push({ _id: normalizedCouponId });
+  if (mongoose.Types.ObjectId.isValid(requestedId)) {
+    orFilters.push({ _id: requestedId });
   }
-  orFilters.push({ couponId: normalizedCouponId });
-  orFilters.push({ code: normalizedCouponId.toUpperCase() });
+  orFilters.push({ couponId: requestedId });
+  orFilters.push({ code: requestedId.toUpperCase() });
 
   const userCoupon = await applySession(
     UserCoupon.findOne({
@@ -525,43 +552,54 @@ export const markCollectedCouponUsed = async ({
     throw createOfferError("Collected coupon not found", 404);
   }
 
+  if (userCoupon.status === USER_COUPON_STATUS.USED) {
+    throw createOfferError("Coupon has already been used", 409);
+  }
+
+  // Expiry was checked when the order was priced; the discount is already given.
   const couponDefinition = await resolveCouponDefinition(
     userCoupon.couponId || userCoupon._id,
     userCoupon.code
   );
 
-  const isExpired =
-    !couponDefinition || new Date(couponDefinition.validTill).getTime() < Date.now();
+  // Both updates are conditional, so concurrent payments cannot reuse the coupon
+  // or push it past its usage limit.
+  const markedCoupon = await UserCoupon.findOneAndUpdate(
+    { _id: userCoupon._id, status: { $ne: USER_COUPON_STATUS.USED } },
+    {
+      $set: {
+        status: USER_COUPON_STATUS.USED,
+        usedAt: new Date(),
+        usedBookingId: normalizedBookingId || null,
+      },
+    },
+    { new: true, session }
+  );
 
-  if (!couponDefinition || isExpired) {
-    userCoupon.status = USER_COUPON_STATUS.EXPIRED;
-    await userCoupon.save({ session });
-    throw createOfferError("Coupon has expired", 400);
-  }
-
-  if (userCoupon.status === USER_COUPON_STATUS.USED) {
+  if (!markedCoupon) {
     throw createOfferError("Coupon has already been used", 409);
   }
 
-  if (userCoupon.status === USER_COUPON_STATUS.EXPIRED) {
-    throw createOfferError("Coupon has expired", 400);
-  }
-
-  userCoupon.status = USER_COUPON_STATUS.USED;
-  userCoupon.usedAt = new Date();
-  userCoupon.usedBookingId = normalizedBookingId || null;
-  await userCoupon.save({ session });
-
-  // Increment usedCount on DB Coupon if applicable
-  if (couponDefinition.isDbCoupon && couponDefinition.mongoCouponId) {
-    await Coupon.findByIdAndUpdate(
-      couponDefinition.mongoCouponId,
+  if (couponDefinition?.isDbCoupon && couponDefinition.mongoCouponId) {
+    const counted = await Coupon.findOneAndUpdate(
+      { _id: couponDefinition.mongoCouponId, ...USAGE_LIMIT_AVAILABLE },
       { $inc: { usedCount: 1 } },
-      { session }
+      { new: true, session }
     );
+
+    if (!counted) {
+      // Without a transaction there is nothing to roll the coupon back.
+      if (!session) {
+        await UserCoupon.updateOne(
+          { _id: userCoupon._id },
+          { $set: { status: userCoupon.status, usedAt: null, usedBookingId: null } }
+        );
+      }
+      throw createOfferError("This coupon has reached its usage limit", 409);
+    }
   }
 
-  return userCoupon;
+  return markedCoupon;
 };
 
 export const getPublicOfferCategories = () => ({

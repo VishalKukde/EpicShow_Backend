@@ -1,3 +1,65 @@
+import { getSummaryJob } from "../services/movieAiSummary.service.js";
+
+/**
+ * Streaming version: sends the movie's details as soon as they are known, then the summary
+ * as it is written. `?warm=1` only starts (or reuses) the generation so a later click is instant.
+ */
+export const streamMovieAi = async (req, res) => {
+  const movieTitle = String(req.body?.movieTitle || "").trim();
+  const releaseDate = String(req.body?.releaseDate || "").trim();
+
+  if (!movieTitle) {
+    return res.status(400).json({ message: "Movie title is required." });
+  }
+  if (!process.env.GEMINI_KEY && !process.env.GEMINI_API_KEY) {
+    return res.status(500).json({ message: "Gemini API key is not configured." });
+  }
+
+  const job = getSummaryJob({ movieTitle, releaseDate });
+
+  if (req.query.warm) {
+    return res.status(202).json({ warming: true });
+  }
+
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders?.();
+
+  let closed = false;
+  const send = (payload) => {
+    if (!closed) res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  let unsubscribe = null;
+  unsubscribe = job.subscribe((event) => {
+    if (event.type === "meta") send({ meta: event.meta });
+    else if (event.type === "chunk") send({ chunk: event.text });
+    else if (event.type === "error") {
+      send({ error: event.message });
+      finish();
+    } else if (event.type === "done") {
+      send({ done: true });
+      finish();
+    }
+  });
+
+  function finish() {
+    if (closed) return;
+    unsubscribe?.();
+    res.write("data: [DONE]\n\n");
+    res.end();
+    closed = true;
+  }
+
+  // Leaving early only detaches this viewer; the shared generation keeps going for the cache.
+  res.on("close", () => {
+    closed = true;
+    unsubscribe?.();
+  });
+};
+
 const getTmdbMovieMeta = async ({ movieTitle, releaseDate }) => {
   const token = process.env.TMDB_BEARER_TOKEN || process.env.NEXT_PUBLIC_TMDB_BEARER_TOKEN;
   if (!token) return null;
@@ -173,7 +235,6 @@ export const askMovieAi = async (req, res) => {
     );
 
     const payload = await response.json();
-    console.log(payload)
 
     if (!response.ok) {
       const rawMessage = payload?.error?.message || "Failed to generate AI summary.";
@@ -181,10 +242,12 @@ export const askMovieAi = async (req, res) => {
         response.status === 429 ||
         /quota exceeded|rate limit|too many requests|please retry in|free_tier_requests/i.test(rawMessage);
 
-      return res.status(isQuotaError ? 429 : response.status || 500).json({
+      console.error("Gemini request failed:", response.status, rawMessage);
+
+      return res.status(isQuotaError ? 429 : 502).json({
         message: isQuotaError
           ? "Server busy, please wait a moment before trying again"
-          : rawMessage,
+          : "Failed to generate AI summary.",
       });
     }
 
@@ -207,7 +270,7 @@ export const askMovieAi = async (req, res) => {
       meta: movieMeta || null,
     });
   } catch (error) {
-    const message = error?.message || "Failed to generate AI summary.";
-    return res.status(500).json({ message });
+    console.error("askMovieAi error:", error);
+    return res.status(500).json({ message: "Failed to generate AI summary." });
   }
 };

@@ -2,6 +2,13 @@ import { ai, MODEL_EMBEDDING } from "../config/gemini.config.js";
 
 // In-memory cache for query embeddings to avoid duplicate API calls
 const embeddingCache = new Map();
+const EMBEDDING_CACHE_MAX = 300;
+const rememberEmbedding = (key, values) => {
+  if (embeddingCache.size >= EMBEDDING_CACHE_MAX) {
+    embeddingCache.delete(embeddingCache.keys().next().value); // drop the oldest
+  }
+  embeddingCache.set(key, values);
+};
 
 /**
  * Generate a vector embedding for a single string
@@ -27,7 +34,7 @@ export async function embedText(text) {
 
     const values = res.embeddings?.[0]?.values;
     if (Array.isArray(values) && values.length > 0) {
-      embeddingCache.set(normalized, values);
+      rememberEmbedding(normalized, values);
       return values;
     }
 

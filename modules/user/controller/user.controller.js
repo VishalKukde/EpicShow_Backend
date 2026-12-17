@@ -127,7 +127,7 @@ export const generateProfileAvatarImage = async (req, res) => {
     });
   } catch (error) {
     console.error("AI avatar generation error:", error);
-    return res.status(500).json({ message: error?.message || "Failed to generate avatar." });
+    return res.status(500).json({ message: "Failed to generate avatar." });
   }
 };
 
@@ -184,6 +184,13 @@ export const updateProfile = async (req, res) => {
           return res.status(400).json({ message: "notifications must be a boolean" });
         }
         updates["preferences.notifications"] = preferences.notifications;
+      }
+
+      if (preferences.bookingReminders !== undefined) {
+        if (typeof preferences.bookingReminders !== "boolean") {
+          return res.status(400).json({ message: "bookingReminders must be a boolean" });
+        }
+        updates["preferences.bookingReminders"] = preferences.bookingReminders;
       }
 
       if (preferences.seat !== undefined) {

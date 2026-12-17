@@ -9,6 +9,7 @@ import { parseUserAgent, getClientIp } from "../../../utils/parseUserAgent.js";
 import User from "../../user/model/User.js";
 import UserSession from "../../user/model/UserSession.js";
 import { isRegistrationEnabled } from "../../platform/service/platform.service.js";
+import { resolveReferral } from "../../referral/service/referral.service.js";
 
 dotenv.config();
 const isProd = process.env.NODE_ENV === "production";
@@ -37,14 +38,33 @@ export const register = asyncHandler(async (req, res) => {
         });
     }
 
-    await User.create(req.body);
+    // Only these fields come from the sign-up form. Passing req.body through
+    // would let a caller set role, walletBalance, rewardPoints or membership.
+    const { name, email, password, referralCode } = req.body || {};
+    if ([name, email, password].some((value) => typeof value !== "string" || !value.trim())) {
+        return res.status(400).json({ message: "Name, email and password are required" });
+    }
+
+    try {
+        const referral = await resolveReferral(referralCode, email);
+        await User.create({ name, email, password, ...referral });
+    } catch (error) {
+        if (error.code !== 11000) throw error;
+        return res.status(409).json({ message: "An account with this email already exists." });
+    }
     res.status(201).json({
         message: "User registered successfully. Please login.",
     });
 });
 
 export const login = asyncHandler(async (req, res) => {
-    const { email, password, rememberMe } = req.body;
+    const { email, password, rememberMe } = req.body || {};
+
+    // Strings only: an object here would be read as a query operator.
+    if (typeof email !== "string" || typeof password !== "string" || !email || !password) {
+        return res.status(401).json({ message: "Invalid credentials" });
+    }
+
     const user = await User.findOne({ email }).select("+password");
 
     if (!user) {
@@ -59,6 +79,15 @@ export const login = asyncHandler(async (req, res) => {
 
     if (user.status === "Suspended" || user.status === "Deactivated") {
         return res.status(403).json({ message: "Your account is suspended" });
+    }
+
+    // Admins need the second factor, so a password alone never signs them in.
+    // An admin without an authenticator enrols from the admin sign-in page.
+    if (user.role === "admin") {
+        return res.status(403).json({
+            message: "Admin accounts must sign in from the Admin tab with an authenticator code.",
+            code: "ADMIN_2FA_REQUIRED",
+        });
     }
 
     const sessionId = crypto.randomUUID();
@@ -250,6 +279,8 @@ export const changePassword = asyncHandler(async (req, res) => {
                 refreshToken: null,
             },
             $inc: { tokenVersion: 1 },
+            // A reset link requested earlier must not outlive this change.
+            $unset: { passwordResetTokenHash: 1, passwordResetExpires: 1 },
         }
     );
 
@@ -263,7 +294,7 @@ export const changePassword = asyncHandler(async (req, res) => {
     res.clearCookie("refreshToken", cookieOptions(req));
 
     sendPasswordChangedEmail({
-        to: "vishalkukde4432@gmail.com",
+        to: user.email,
         name: user.name,
         changedAt: new Date(),
     }).catch((error) => {

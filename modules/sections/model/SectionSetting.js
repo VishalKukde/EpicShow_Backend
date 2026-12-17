@@ -20,6 +20,12 @@ const sectionSettingSchema = new mongoose.Schema(
       default: "",
       trim: true,
     },
+    /** Which hero design the storefront shows for this section (see HERO_STYLES). */
+    heroStyle: {
+      type: String,
+      default: "",
+      trim: true,
+    },
     updatedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",

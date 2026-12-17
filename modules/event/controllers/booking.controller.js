@@ -19,8 +19,9 @@ export const getEventBooking = async (req, res) => {
     const EXPIRE_ELIGIBLE = ["pending", "paid"];
 
     if (showDateTime < now && EXPIRE_ELIGIBLE.includes(booking.status)) {
+      // Shown as expired but not saved: a rescheduled event keeps its tickets,
+      // and sold counts stay correct.
       booking.status = "expired";
-      await booking.save();
     }
 
     const payment = await Payment.findOne({
@@ -63,7 +64,7 @@ export const getEventBookings = async (req, res) => {
           localField: "itemId",
           foreignField: "_id",
           as: "show",
-          pipeline: [{ $project: { title: 1, imageUrl: 1, venue: 1, city: 1 } }],
+          pipeline: [{ $project: { title: 1, bannerImage: 1, venue: 1, city: 1 } }],
         },
       },
       { $unwind: { path: "$show", preserveNullAndEmptyArrays: true } },
@@ -71,7 +72,7 @@ export const getEventBookings = async (req, res) => {
         $addFields: {
           show: {
             name: { $ifNull: ["$show.title", "Event"] },
-            imageUrl: "$show.imageUrl",
+            imageUrl: "$show.bannerImage",
           },
           cinemaId: {
             $cond: [
@@ -93,7 +94,7 @@ export const getEventBookings = async (req, res) => {
         $addFields: {
           hour24: {
             $cond: [
-              { $eq: ["$period", "PM"] },
+              { $eq: [{ $toUpper: "$period" }, "PM"] },
               {
                 $cond: [
                   { $eq: ["$hour", 12] },
@@ -141,13 +142,20 @@ export const getEventBookings = async (req, res) => {
         $addFields: {
           status: {
             $cond: [
-              { $lt: ["$showDateTime", "$$NOW"] },
+              {
+                $and: [
+                  { $lt: ["$showDateTime", "$$NOW"] },
+                  { $in: ["$status", ["pending", "paid"]] },
+                ],
+              },
               "expired",
               "$status",
             ],
           },
         },
       },
+      // The booking cards read the date from showTime.
+      { $addFields: { showTime: "$showDateTime" } },
       {
         $project: {
           hour: 0,

@@ -1,8 +1,16 @@
 import Booking from "../models/Booking.js";
 import Payment from "../models/Payment.js";
-import {parseShowDateTime} from "../../../utils/Helper.js"
 import Movie from "../models/Movie.js";
+import BookedSeat from "../models/BookedSeat.js";
+import User from "../../user/model/User.js";
+import RewardTransaction from "../../wallet/model/RewardTransaction.js";
+import { emitSeatUnlocked } from "../socket/show.socket.js";
+import { getShowStartTime, toIdString } from "../utils/show.utils.js";
 import mongoose from "mongoose";
+import { emitAppEvent } from "../../../utils/appEvents.js";
+
+const createHttpError = (message, statusCode) =>
+  Object.assign(new Error(message), { statusCode });
 
 export const getBooking = async (req, res) => {
   try {
@@ -15,13 +23,14 @@ export const getBooking = async (req, res) => {
       return res.status(404).json({ message: "Booking not found" });
     }
 
-    const showDateTime = parseShowDateTime(booking.date, booking.slot);
+    const showDateTime = getShowStartTime(booking.date, booking.slot);
 
     const now = new Date();
     const EXPIRE_ELIGIBLE = ["pending", "paid"];
 
     // ✅ Mark as expired if past
     if (
+      showDateTime &&
       showDateTime < now &&
       EXPIRE_ELIGIBLE.includes(booking.status)
     ) {
@@ -29,9 +38,12 @@ export const getBooking = async (req, res) => {
       await booking.save();
     }
 
-    const payment = await Payment.findOne({
-      bookingId: booking._id,
-    });
+    // A booking can also carry a payment that was returned to the wallet, so
+    // prefer the one the booking was actually paid with.
+    const payment =
+      (booking.paymentId &&
+        (await Payment.findOne({ bookingId: booking._id, paymentId: booking.paymentId }))) ||
+      (await Payment.findOne({ bookingId: booking._id }));
 
     res.json({
       booking,
@@ -86,7 +98,12 @@ export const getAllMovieBookings = async (req, res) => {
           localField: "_id",
           foreignField: "bookingId",
           as: "payment",
-          pipeline: [{ $project: { status: 1, method: 1, amount: 1 } }],
+          // One row per booking: "success" sorts ahead of "refunded".
+          pipeline: [
+            { $sort: { status: -1 } },
+            { $limit: 1 },
+            { $project: { status: 1, method: 1, amount: 1 } },
+          ],
         },
       },
       { $unwind: { path: "$payment", preserveNullAndEmptyArrays: true } },
@@ -265,92 +282,166 @@ export const getAllMovieBookings = async (req, res) => {
     res.status(500).json({
       success: false,
       message: "Failed to fetch bookings",
-      error: error.message,
     })
   }
 }
 
-// Cancelled Booking 
-export const cancelBooking = async (req, res) => {
+// Takes back the points this booking earned, as far as the balance allows.
+const reverseEarnedRewardPoints = async ({ booking, session }) => {
+  const earned = await RewardTransaction.find({
+    bookingId: booking._id,
+    user: booking.userId,
+    type: "earn",
+  })
+    .select("points")
+    .session(session);
+  const earnedPoints = earned.reduce((total, item) => total + item.points, 0);
 
-  const session = await mongoose.startSession();
-session.startTransaction();
+  if (earnedPoints <= 0) return 0;
 
-  try {
-    const userId = req.user.id;
-    const bookingId = req.params.id;
+  const user = await User.findById(booking.userId).select("rewardPoints").session(session);
+  const balanceBefore = Number((user?.rewardPoints ?? 0).toFixed(2));
+  const points = Number(Math.min(earnedPoints, balanceBefore).toFixed(2));
 
-    const booking = await Booking.findOne({
-      _id: bookingId,
-      userId: userId,
-    });
+  if (points <= 0) return 0;
 
-    if (!booking) {
-      return res.status(404).json({ message: "Booking not found" });
-    }
+  const balanceAfter = Number((balanceBefore - points).toFixed(2));
+  await User.updateOne(
+    { _id: booking.userId },
+    { $set: { rewardPoints: balanceAfter } },
+    { session }
+  );
 
-    if (!booking) {
-      return res.status(404).json({
-        success: false,
-        message: "Booking not found",
-      })
-    }
-
-    // ❌ Cannot cancel if already cancelled
-    if (booking.status === "cancelled") {
-      return res.status(400).json({
-        success: false,
-        message: "Booking already cancelled",
-      })
-    }
-
-    // ❌ Cannot cancel expired
-    if (booking.status === "expired") {
-      return res.status(400).json({
-        success: false,
-        message: "Cannot cancel expired booking",
-      })
-    }
-
-    const payment = await Payment.findOne({
-      bookingId: booking._id,
-    });
-
-    if (!payment) {
-    await session.abortTransaction();
-    session.endSession();
-    return res.status(404).json({
-      success: false,
-      message: "Payment not found",
-    });
+  // RewardTransaction points start at 1.
+  if (points >= 1) {
+    await RewardTransaction.create(
+      [
+        {
+          user: booking.userId,
+          type: "reversal",
+          points,
+          balanceBefore,
+          balanceAfter,
+          bookingId: booking._id,
+        },
+      ],
+      { session }
+    );
   }
 
-   booking.status = "cancelled";
-  await booking.save({ session });
+  return points;
+};
 
-  payment.status = "refund_initiated";
-  await payment.save({ session });
+// Cancels a paid movie, event or gaming booking. The refund goes to the wallet.
+export const cancelBooking = async (req, res) => {
+  let session;
 
-  // ✅ Commit only if BOTH succeed
-  await session.commitTransaction();
-  session.endSession();
+  try {
+    const userId = toIdString(req.user?.id);
+    const bookingId = req.params.id;
+
+    if (!userId || !mongoose.isValidObjectId(bookingId)) {
+      throw createHttpError("Booking not found", 404);
+    }
+
+    session = await mongoose.startSession();
+    let outcome;
+
+    await session.withTransaction(async () => {
+      const booking = await Booking.findOne({ _id: bookingId, userId }).session(session);
+
+      if (!booking) {
+        throw createHttpError("Booking not found", 404);
+      }
+
+      if (booking.status === "cancelled") {
+        throw createHttpError("Booking already cancelled", 400);
+      }
+
+      if (booking.status === "expired") {
+        throw createHttpError("Cannot cancel expired booking", 400);
+      }
+
+      if (booking.status !== "paid") {
+        throw createHttpError("Only a paid booking can be cancelled", 400);
+      }
+
+      const showStartsAt = getShowStartTime(booking.date, booking.slot);
+
+      if (!showStartsAt || showStartsAt <= new Date()) {
+        throw createHttpError("Cannot cancel a show that has already started", 400);
+      }
+
+      const payment = await Payment.findOne({
+        bookingId: booking._id,
+        status: "success",
+      }).session(session);
+
+      if (!payment) {
+        throw createHttpError("Payment not found", 404);
+      }
+
+      booking.status = "cancelled";
+      await booking.save({ session });
+
+      const releasedSeats = await BookedSeat.find({ bookingId: booking._id })
+        .select("showId seatId")
+        .session(session)
+        .lean();
+      await BookedSeat.deleteMany({ bookingId: booking._id }, { session });
+
+      // Queued for the admin, who approves it and credits the wallet.
+      payment.status = "refund_initiated";
+      await payment.save({ session });
+
+      const reversedRewardPoints = await reverseEarnedRewardPoints({ booking, session });
+
+      outcome = {
+        booking,
+        releasedSeats,
+        refundAmount: payment.amount,
+        reversedRewardPoints,
+      };
+    });
+
+    const { booking, releasedSeats, ...refund } = outcome;
+
+    emitAppEvent("booking:cancelled", {
+      userId,
+      bookingId: String(booking._id),
+      category: ["event", "gaming"].includes(booking.showType) ? booking.showType : "movie",
+    });
+
+    if (releasedSeats.length > 0) {
+      try {
+        await emitSeatUnlocked({
+          showId: releasedSeats[0].showId,
+          seatIds: releasedSeats.map((seat) => seat.seatId),
+          userId,
+          reason: "cancelled",
+        });
+      } catch (realtimeError) {
+        console.error("Post-cancellation seat update failed:", realtimeError);
+      }
+    }
 
     return res.status(200).json({
       success: true,
-      message: "Booking cancelled successfully",
+      message: "Booking cancelled. The refund will be added to your wallet once approved.",
       data: booking,
-    })
-
+      ...refund,
+    });
   } catch (error) {
-    console.error("Cancel booking error:", error)
+    console.error("Cancel booking error:", error);
 
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Failed to cancel booking",
-      error: error.message,
-    })
+      message: error.statusCode ? error.message : "Failed to cancel booking",
+    });
+  } finally {
+    await session?.endSession();
   }
-}
+};
 
 
 export const getUserBookingStats = async (req, res) => {
@@ -366,7 +457,7 @@ export const getUserBookingStats = async (req, res) => {
     });
 
     const upcomingPaidBookings = paidBookings.filter((b) => {
-      const showDateTime = parseShowDateTime(b.date, b.slot);
+      const showDateTime = getShowStartTime(b.date, b.slot);
       return showDateTime > now;
     }).length;
 

@@ -2,6 +2,7 @@ import fs from "fs/promises";
 import path from "path";
 import { fileURLToPath } from "url";
 import Gaming from "../models/Gaming.js";
+import { getSoldPasses, seatsLeft } from "../services/capacity.service.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -46,9 +47,11 @@ export const getGaming = async (req, res) => {
   try {
     await seedGamingIfEmpty();
     const items = await Gaming.find().sort({ startDateTime: 1 });
-    res.json(items);
+    const sold = await getSoldPasses(items.map((item) => String(item._id)));
+    res.json(items.map((item) => ({ ...item.toJSON(), seatsLeft: seatsLeft(item, sold) })));
   } catch (err) {
-    res.status(500).json({ message: err.message || "Failed to fetch gaming shows" });
+    console.error("Failed to fetch gaming shows:", err);
+    res.status(500).json({ message: "Failed to fetch gaming shows" });
   }
 };
 
@@ -58,7 +61,8 @@ export const getGamingById = async (req, res) => {
     if (!item) {
       return res.status(404).json({ message: "Gaming show not found" });
     }
-    res.json(item);
+    const sold = await getSoldPasses([String(item._id)]);
+    res.json({ ...item.toJSON(), seatsLeft: seatsLeft(item, sold) });
   } catch (err) {
     res.status(404).json({ message: "Gaming show not found" });
   }
@@ -162,7 +166,9 @@ export const createGaming = async (req, res) => {
     const created = await Gaming.insertMany(normalized, { ordered: true });
     return res.status(201).json(Array.isArray(payload) ? created : created[0]);
   } catch (err) {
-    return res.status(500).json({ message: err.message || "Failed to create gaming show" });
+    const invalid = err.name === "ValidationError" || err.name === "CastError";
+    if (!invalid) console.error("Failed to create gaming show:", err);
+    return res.status(invalid ? 400 : 500).json({ message: invalid ? err.message : "Failed to create gaming show" });
   }
 };
 
@@ -175,7 +181,9 @@ export const deleteGaming = async (req, res) => {
     }
     return res.json({ message: "Gaming event deleted successfully from database", id });
   } catch (err) {
-    return res.status(500).json({ message: err.message || "Failed to delete gaming event" });
+    const invalid = err.name === "ValidationError" || err.name === "CastError";
+    if (!invalid) console.error("Failed to delete gaming event:", err);
+    return res.status(invalid ? 400 : 500).json({ message: invalid ? err.message : "Failed to delete gaming event" });
   }
 };
 
@@ -214,7 +222,9 @@ export const updateGaming = async (req, res) => {
 
     return res.json(updated);
   } catch (err) {
-    return res.status(500).json({ message: err.message || "Failed to update gaming event" });
+    const invalid = err.name === "ValidationError" || err.name === "CastError";
+    if (!invalid) console.error("Failed to update gaming event:", err);
+    return res.status(invalid ? 400 : 500).json({ message: invalid ? err.message : "Failed to update gaming event" });
   }
 };
 

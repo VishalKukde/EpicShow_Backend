@@ -1,5 +1,3 @@
-import { getClientIp } from "../../../utils/parseUserAgent.js";
-
 /**
  * Request throttle for the admin authentication endpoints.
  *
@@ -42,7 +40,8 @@ export function adminAuthThrottle(req, res, next) {
     // Keyed on the IP and the claimed email together, so an attacker cannot lock
     // a real admin out of their own account by hammering it from somewhere else.
     const email = String(req.body?.email || "").trim().toLowerCase();
-    const key = `${getClientIp(req)}|${email}`;
+    // req.ip, not the raw X-Forwarded-For header, which the caller can forge.
+    const key = `${req.ip}|${email}`;
 
     const recent = (attempts.get(key) || []).filter((at) => now - at < WINDOW_MS);
 
@@ -64,5 +63,5 @@ export function adminAuthThrottle(req, res, next) {
 /** Clears the bucket once a caller has proved who they are. */
 export function clearAdminThrottle(req) {
     const email = String(req.body?.email || "").trim().toLowerCase();
-    attempts.delete(`${getClientIp(req)}|${email}`);
+    attempts.delete(`${req.ip}|${email}`);
 }

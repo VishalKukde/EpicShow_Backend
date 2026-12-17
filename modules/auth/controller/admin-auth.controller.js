@@ -66,11 +66,26 @@ async function loadVerifiedAdmin(email, password) {
     return user;
 }
 
+/** A confirmed authenticator whose secret can still be read. */
+const isEnrolled = (user) =>
+    Boolean(user.adminTotp?.enabled) &&
+    Boolean(user.adminTotp?.secret) &&
+    canDecryptSecret(user.adminTotp.secret);
+
+const ALREADY_ENROLLED = {
+    message:
+        "An authenticator is already set up for this account. Disable it from Profile > Security before setting up a new one.",
+    code: "TOTP_ALREADY_ENABLED",
+};
+
 /**
  * Step 1 of enrolment: issue a secret and a QR code.
  *
- * Requires the admin's password, so possession of an unlocked browser is not
- * enough to re-enrol a new authenticator.
+ * Requires the admin's password. A working enrolment is never replaced here:
+ * otherwise the password alone would be enough to swap in a new authenticator
+ * and skip the second factor. Removing one needs a current code
+ * (disableAdminTotp); if the device is lost, clear adminTotp.enabled for the
+ * account directly in the database.
  */
 export const startAdminTotpSetup = asyncHandler(async (req, res) => {
     const { email, password } = req.body || {};
@@ -84,6 +99,10 @@ export const startAdminTotpSetup = asyncHandler(async (req, res) => {
         return res.status(403).json({ message: "Your account is suspended." });
     }
 
+    if (isEnrolled(user)) {
+        return res.status(409).json(ALREADY_ENROLLED);
+    }
+
     // An enrolment that was started but never confirmed is resumed rather than
     // replaced. Rotating the secret on every call would silently invalidate a
     // QR code the admin had already scanned — and this endpoint is reached both
@@ -93,8 +112,7 @@ export const startAdminTotpSetup = asyncHandler(async (req, res) => {
         !user.adminTotp.enabled &&
         canDecryptSecret(user.adminTotp.secret);
 
-    // `restart` is the explicit "my authenticator is gone, give me a new one"
-    // escape hatch; it is the only way to discard a working enrolment.
+    // `restart` discards an unconfirmed enrolment and issues a new secret.
     const restart = Boolean(req.body?.restart);
 
     let secret;
@@ -104,9 +122,8 @@ export const startAdminTotpSetup = asyncHandler(async (req, res) => {
         secret = decryptSecret(user.adminTotp.secret);
         uri = enrollmentUri(user.email, secret);
     } else {
-        // Re-enrolling replaces any previous authenticator and disables sign-in
-        // until the new one is confirmed, so a half-finished setup cannot lock
-        // the account into an unusable state.
+        // Sign-in stays disabled until the new secret is confirmed, so a
+        // half-finished setup cannot leave the account in an unusable state.
         ({ secret, uri } = createEnrollment(user.email));
 
         user.adminTotp.secret = encryptSecret(secret);
@@ -137,6 +154,10 @@ export const activateAdminTotp = asyncHandler(async (req, res) => {
 
     if (!user || !user.adminTotp?.secret) {
         return res.status(401).json({ message: GENERIC_FAILURE });
+    }
+
+    if (isEnrolled(user)) {
+        return res.status(409).json(ALREADY_ENROLLED);
     }
 
     if (!canDecryptSecret(user.adminTotp.secret)) {

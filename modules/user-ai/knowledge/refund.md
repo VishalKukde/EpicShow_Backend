@@ -23,12 +23,10 @@ EpicShow allows customers to cancel confirmed tickets subject to category-specif
   - Between 12 hours and 4 hours (or chart preparation): 50% deduction of ticket fare.
   - After chart preparation: No cancellation or refund permitted online (TDR filing required).
 
-## Refund Processing Timelines & Modes
-Refunds are initiated automatically the moment a ticket cancellation is approved:
-- **EpicShow Wallet**: **Instant credit within 60 seconds**. Funds can be immediately used for any future booking across Movies, Sports, Gaming, or Trains.
-- **UPI (GPay / PhonePe / Paytm)**: **1 to 3 business days**, credited directly to the linked bank account.
-- **Net Banking**: **2 to 4 working banking days**.
-- **Credit & Debit Cards**: **3 to 5 banking working days**, depending on your issuing bank's settlement cycle.
+## Refund Processing & Mode
+- **All refunds go to your EpicShow Wallet only**, whatever you paid with (UPI, card, net banking or wallet). Nothing is sent back to a bank account or card.
+- When you cancel a ticket, the refund request goes to EpicShow for approval first. Its status moves from **Pending** to **Approved / Refunded**, and the money is credited to your wallet once it is approved.
+- Wallet money can be used immediately for any future booking across Movies, Sports, Gaming, Events, or Trains.
 
 ## Real-Time Refund Status Tracking
 You can monitor the live progress of any initiated refund by navigating to **Profile > Refunds**. Each refund entry shows:

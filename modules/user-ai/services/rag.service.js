@@ -165,7 +165,7 @@ export async function initializeKnowledgeBase() {
  * @param {number} topK
  * @returns {Promise<Array<{ id: string, title: string, category: string, content: string, score: number }>>}
  */
-export async function retrieveKnowledge(query, topK = 4) {
+export async function retrieveKnowledge(query, topK = 4, { embed = true } = {}) {
   if (!query || typeof query !== "string") return [];
 
   // Ensure knowledge base is initialized
@@ -177,10 +177,16 @@ export async function retrieveKnowledge(query, topK = 4) {
   const keywordHits = vectorStore.keywordSearch(query, topK);
   let results = keywordHits.map((kh) => ({ ...kh.document, score: kh.score }));
 
-  // Attempt semantic vector search with a 1500ms timeout
+  // A query whose words all appear in one chunk (2+ words) is answered well enough by keywords;
+  // skipping the embedding call saves a network round trip.
+  const tokenCount = query.toLowerCase().split(/\W+/).filter((t) => t.length > 2).length;
+  const keywordsConclusive = tokenCount >= 2 && keywordHits.length > 0 && keywordHits[0].score >= 1;
+  if (!embed || keywordsConclusive) return results;
+
+  // Attempt semantic vector search, but never hold the answer up for more than 900ms
   try {
     const embedPromise = embedText(query);
-    const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(null), 1500));
+    const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(null), 900));
     const queryVector = await Promise.race([embedPromise, timeoutPromise]);
 
     if (queryVector) {

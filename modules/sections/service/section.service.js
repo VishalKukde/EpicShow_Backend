@@ -1,14 +1,26 @@
 import SectionSetting from "../model/SectionSetting.js";
 
 /** Sections an admin can switch off. */
-export const SECTION_KEYS = ["movies", "sports", "trains", "gaming"];
+export const SECTION_KEYS = ["movies", "sports", "trains", "gaming", "events"];
 
 export const SECTION_LABELS = {
   movies: "Movies",
   sports: "Sports",
   trains: "Trains",
   gaming: "Gaming",
+  events: "Events",
 };
+
+/** Hero designs an admin can pick per section. The first entry is the default. */
+export const HERO_STYLES = {
+  sports: ["stadium", "classic", "floodlights", "scoreboard"],
+  movies: ["classic", "spotlight", "marquee", "filmstrip"],
+};
+
+export const defaultHeroStyle = (key) => HERO_STYLES[key]?.[0] ?? "";
+
+export const resolveHeroStyle = (key, value) =>
+  HERO_STYLES[key]?.includes(value) ? value : defaultHeroStyle(key);
 
 export const DEFAULT_DISABLED_MESSAGE =
   "Booking for this section isn't open right now. Please check back soon.";
@@ -24,7 +36,7 @@ export const invalidateSectionCache = () => {
 const toMap = (docs) => {
   const map = new Map();
   SECTION_KEYS.forEach((key) => {
-    map.set(key, { key, bookingEnabled: true, message: "", updatedAt: null });
+    map.set(key, { key, bookingEnabled: true, message: "", heroStyle: defaultHeroStyle(key), updatedAt: null });
   });
   docs.forEach((doc) => {
     if (!SECTION_KEYS.includes(doc.key)) return;
@@ -32,6 +44,7 @@ const toMap = (docs) => {
       key: doc.key,
       bookingEnabled: doc.bookingEnabled !== false,
       message: doc.message || "",
+      heroStyle: resolveHeroStyle(doc.key, doc.heroStyle),
       updatedAt: doc.updatedAt || null,
     });
   });

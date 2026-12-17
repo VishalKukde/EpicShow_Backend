@@ -16,6 +16,9 @@ import Payment from "../../movies/models/Payment.js";
 import User from "../../user/model/User.js";
 import { WalletTransaction } from "../../wallet/model/WalletTransaction.js";
 import { razorpay } from "../../../config/razorpay.js";
+import { creditRefundToWallet } from "../../wallet/service/wallet-refund.service.js";
+import { emitAppEvent } from "../../../utils/appEvents.js";
+import { consumePaymentOrder, recordPaymentOrder } from "../../../utils/paymentOrder.js";
 
 function getUserId(req) {
   return req.user?._id || req.user?.id;
@@ -104,32 +107,17 @@ export const upgradeSubscription = asyncHandler(async (req, res) => {
     return res.status(401).json({ message: "Unauthorized" });
   }
 
-  let result;
-
-  if (paymentMethod === "wallet") {
-    result = await createSubscriptionWithWallet(userId, plan, {
-      amount: billing.amount,
-      durationDays: billing.durationDays,
-      billingCycle: billing.cycle,
-    });
-  } else if (paymentMethod === "mock" || paymentMethod === "razorpay") {
-    const subscription = await createSubscription(userId, plan, {
-      durationDays: billing.durationDays,
-      externalSubscriptionId: req.body?.externalSubscriptionId,
-      metadata: {
-        paymentMethod,
-        billingCycle: billing.cycle,
-        mockPayment: paymentMethod === "mock",
-      },
-    });
-
-    result = {
-      subscription,
-      walletBalance: req.user.walletBalance,
-    };
-  } else {
+  // Card/UPI purchases only activate through /subscription/checkout/*, which
+  // verifies the payment. This endpoint charges the wallet and nothing else.
+  if (paymentMethod !== "wallet") {
     return res.status(400).json({ message: "Unsupported payment method" });
   }
+
+  const result = await createSubscriptionWithWallet(userId, plan, {
+    amount: billing.amount,
+    durationDays: billing.durationDays,
+    billingCycle: billing.cycle,
+  });
 
   res.status(201).json({
     message: "Subscription upgraded successfully",
@@ -225,6 +213,14 @@ export const createSubscriptionCheckoutOrder = asyncHandler(async (req, res) => 
   checkout.razorpayOrderId = order.id;
   await checkout.save();
 
+  await recordPaymentOrder({
+    orderId: order.id,
+    userId,
+    purpose: "subscription",
+    refId: checkout._id,
+    amountPaise: Math.round(billing.amount * 100),
+  });
+
   res.status(201).json({
     checkoutId: checkout._id,
     razorpayOrderId: order.id,
@@ -233,6 +229,82 @@ export const createSubscriptionCheckoutOrder = asyncHandler(async (req, res) => 
     billingCycle: billing.cycle,
   });
 });
+
+// The money was captured but Pro cannot be activated: record the payment and put
+// the amount in the user's wallet.
+async function refundSubscriptionPaymentToWallet({
+  checkoutId,
+  userId,
+  orderId,
+  paymentId,
+  signature,
+  method,
+  currency,
+  reason,
+}) {
+  const session = await mongoose.startSession();
+  let result;
+
+  try {
+    await session.withTransaction(async () => {
+      const order = await consumePaymentOrder({
+        orderId,
+        paymentId,
+        signature,
+        userId,
+        purpose: "subscription",
+        refId: checkoutId,
+        session,
+      });
+      const amount = Number((order.amountPaise / 100).toFixed(2));
+
+      await SubscriptionCheckout.updateOne(
+        { _id: checkoutId, userId, status: "pending" },
+        { $set: { status: "failed" } },
+        { session }
+      );
+
+      const [payment] = await Payment.create(
+        [
+          {
+            paymentFor: "subscription",
+            bookingId: null,
+            orderId,
+            paymentId,
+            signature,
+            method,
+            amount,
+            currency: currency || "INR",
+            status: "refunded",
+            refundId: `wallet_refund_${paymentId}`,
+          },
+        ],
+        { session }
+      );
+
+      const walletBalance = await creditRefundToWallet({
+        userId,
+        amount,
+        note: "Refund for Pro subscription payment that could not be applied",
+        paymentRecordId: payment._id,
+        session,
+      });
+
+      result = {
+        success: false,
+        refundedToWallet: true,
+        refundedAmount: amount,
+        walletBalance,
+        message: `${reason}. ₹${amount.toFixed(2)} has been added to your wallet.`,
+      };
+    });
+
+    emitAppEvent("wallet:refunded", { userId, amount: result.refundedAmount, bookingId: null });
+    return result;
+  } finally {
+    await session.endSession();
+  }
+}
 
 export const verifySubscriptionCheckoutPayment = asyncHandler(async (req, res) => {
   const userId = getUserId(req);
@@ -247,51 +319,76 @@ export const verifySubscriptionCheckoutPayment = asyncHandler(async (req, res) =
     return res.status(401).json({ message: "Unauthorized" });
   }
 
-  if (!checkoutId || !razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+  if (
+    !mongoose.isValidObjectId(checkoutId) ||
+    !razorpay_order_id ||
+    !razorpay_payment_id ||
+    !razorpay_signature
+  ) {
     return res.status(400).json({ message: "Missing payment details" });
   }
 
-  const expectedSignature = crypto
-    .createHmac("sha256", process.env.RAZORPAY_SECRET)
-    .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-    .digest("hex");
+  const existingCheckout = await SubscriptionCheckout.findOne({ _id: checkoutId, userId });
 
-  if (expectedSignature !== razorpay_signature) {
-    return res.status(400).json({ message: "Invalid payment signature" });
+  if (!existingCheckout) {
+    return res.status(404).json({ message: "Subscription checkout not found" });
+  }
+
+  if (
+    existingCheckout.status === "paid" &&
+    existingCheckout.paymentId === razorpay_payment_id
+  ) {
+    const membership = await syncMembership(userId);
+    return res.json({
+      success: true,
+      membership,
+      subscriptionId: existingCheckout.subscriptionId,
+      alreadyPaid: true,
+      paymentId: existingCheckout.paymentId,
+    });
+  }
+
+  // Only used for the payment method shown in history.
+  let paymentDetails = {};
+  try {
+    paymentDetails = await razorpay.payments.fetch(razorpay_payment_id);
+  } catch (fetchError) {
+    console.error("Failed to fetch Razorpay payment:", fetchError);
+  }
+
+  if (["failed", "refunded"].includes(paymentDetails.status)) {
+    return res.status(400).json({ message: "This payment was not successful" });
   }
 
   const session = await mongoose.startSession();
+  let orderVerified = false;
+  let result;
 
   try {
-    let result;
-
     await session.withTransaction(async () => {
+      await consumePaymentOrder({
+        orderId: razorpay_order_id,
+        paymentId: razorpay_payment_id,
+        signature: razorpay_signature,
+        userId,
+        purpose: "subscription",
+        refId: checkoutId,
+        session,
+      });
+      orderVerified = true;
+
       const checkout = await SubscriptionCheckout.findOne({
         _id: checkoutId,
         userId,
       }).session(session);
 
-      if (!checkout) {
-        throw createHttpError("Subscription checkout not found", 404);
-      }
-
-      if (checkout.status === "paid") {
-        result = {
-          subscriptionId: checkout.subscriptionId,
-          alreadyPaid: true,
-          paymentId: checkout.paymentId,
-        };
-        return;
-      }
-
-      if (checkout.status !== "pending") {
-        throw createHttpError("Subscription checkout is not payable", 400);
+      if (!checkout || checkout.status !== "pending") {
+        throw createHttpError("Subscription checkout is not payable", 409);
       }
 
       await assertNoActiveSubscription(userId, session);
 
       const billing = getPlanBillingDetails(checkout.billingCycle);
-      const paymentDetails = await razorpay.payments.fetch(razorpay_payment_id);
       const subscription = await createSubscription(userId, "pro", {
         session,
         durationDays: billing.durationDays,
@@ -330,17 +427,39 @@ export const verifySubscriptionCheckoutPayment = asyncHandler(async (req, res) =
         paymentId: payment[0]._id,
       };
     });
+  } catch (error) {
+    if (!orderVerified) {
+      throw error;
+    }
 
-    const membership = await syncMembership(userId);
+    console.error("Subscription could not be activated after payment:", error);
 
-    res.json({
-      success: true,
-      membership,
-      ...result,
+    const refund = await refundSubscriptionPaymentToWallet({
+      checkoutId,
+      userId,
+      orderId: razorpay_order_id,
+      paymentId: razorpay_payment_id,
+      signature: razorpay_signature,
+      method: paymentDetails.method,
+      currency: paymentDetails.currency,
+      reason:
+        error.statusCode && error.statusCode < 500
+          ? error.message
+          : "Pro could not be activated",
     });
+
+    return res.status(409).json(refund);
   } finally {
     await session.endSession();
   }
+
+  const membership = await syncMembership(userId);
+
+  res.json({
+    success: true,
+    membership,
+    ...result,
+  });
 });
 
 export const paySubscriptionCheckoutWithWallet = asyncHandler(async (req, res) => {

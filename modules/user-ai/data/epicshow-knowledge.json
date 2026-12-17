@@ -81,7 +81,7 @@
     "category": "cancellation-refunds",
     "title": "Refund Timelines & Credit Modes",
     "keywords": ["refund", "refund status", "how long refund takes", "money back", "wallet refund"],
-    "content": "When a booking is cancelled: 1) EpicShow Wallet refunds are credited instantly within 60 seconds. 2) UPI and Net Banking refunds take 1 to 3 business days. 3) Credit and Debit card refunds take 3 to 5 banking working days depending on your issuing bank. You can track real-time refund status under Profile > Refunds."
+    "content": "All refunds are credited to your EpicShow Wallet only, whatever method you paid with (UPI, card, net banking or wallet). Nothing is sent back to a bank account or card. A refund for a cancelled booking is credited once it has been processed; cancelled train tickets are refunded at 75% of the fare. You can track refund status under Profile > Refunds."
   },
   {
     "id": "offers-coupons-rewards",

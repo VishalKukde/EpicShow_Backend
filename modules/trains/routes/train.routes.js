@@ -9,16 +9,9 @@ import {
   verifyTrainPayment,
 } from "../controllers/train.payment.controller.js";
 import authMiddleware from "../../../middleware/auth.middleware.js";
+import requireAdmin from "../../../middleware/requireAdmin.middleware.js";
 
 const router = express.Router();
-
-const requireAdmin = (req, res, next) => {
-  if (req.user?.role !== "admin") {
-    return res.status(403).json({ message: "Admin access required" });
-  }
-
-  return next();
-};
 
 // Public routes
 router.get("/", trainController.getAllTrains);
@@ -33,10 +26,9 @@ router.post("/payment/create-order", authMiddleware, requireSectionEnabled("trai
 router.post("/payment/verify", authMiddleware, verifyTrainPayment);
 router.post("/payment/fail", authMiddleware, markTrainPaymentFailed);
 router.post("/payment/wallet-pay", authMiddleware, requireSectionEnabled("trains"), payTrainWithWallet);
-router.post("/book", authMiddleware, trainController.bookTrain);
 router.get("/user/bookings", authMiddleware, trainController.getUserBookings);
 router.get("/bookings/profile", authMiddleware, trainController.getProfileTrainBookings);
-router.get("/booking/pnr/:pnr", trainController.getBookingByPNR);
+router.get("/booking/pnr/:pnr", authMiddleware, trainController.getBookingByPNR);
 router.get("/booking/:id", authMiddleware, trainController.getTrainBooking);
 router.put("/cancel/:bookingId", authMiddleware, trainController.cancelBooking);
 
