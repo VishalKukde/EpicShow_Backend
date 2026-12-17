@@ -4,6 +4,10 @@ import Gaming from "../../gaming/models/Gaming.js";
 import Sport from "../../sports/models/Sport.js";
 import { buildShowId, getShowStartTime, toIdString } from "../../movies/utils/show.utils.js";
 import ShowAlert from "../models/ShowAlert.js";
+import { isSectionLive } from "../../sections/service/section.service.js";
+
+// "Tell me when Sports goes live" is about the whole section, not one show.
+const LAUNCH_ITEM = "sports";
 
 const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
 
@@ -18,6 +22,17 @@ const sendError = (res, error) => {
 const resolveTarget = (userId, input = {}) => {
   const { type, category, cinemaId, date, slot } = input;
   const itemId = toIdString(input.itemId).toLowerCase();
+
+  if (type === "launch") {
+    if (category !== "sport" || itemId !== LAUNCH_ITEM) throw fail("Invalid alert details");
+    return {
+      _id: `${userId}|launch|sport|${LAUNCH_ITEM}`,
+      type,
+      category,
+      itemId: LAUNCH_ITEM,
+      showId: null,
+    };
+  }
 
   const allowed =
     (type === "release" && category === "movie") ||
@@ -43,6 +58,11 @@ const resolveTarget = (userId, input = {}) => {
 
 // Only an existing, upcoming show or release can be subscribed to.
 const assertStillAhead = async ({ type, category, itemId, date, slot }) => {
+  if (type === "launch") {
+    if (await isSectionLive("sports")) throw fail("Sports is already live");
+    return;
+  }
+
   const now = new Date();
   let startsAt = null;
 
@@ -55,8 +75,8 @@ const assertStillAhead = async ({ type, category, itemId, date, slot }) => {
     if (!gaming) throw fail("Gaming show not found", 404);
     startsAt = gaming.startDateTime;
   } else {
-    const sport = await Sport.findById(itemId).select("date time").lean();
-    if (!sport) throw fail("Match not found", 404);
+    const sport = await Sport.findById(itemId).select("date time hidden").lean();
+    if (!sport || sport.hidden) throw fail("Match not found", 404);
     startsAt = getShowStartTime(sport.date, sport.time);
   }
 

@@ -25,6 +25,11 @@ export const resolveHeroStyle = (key, value) =>
 export const DEFAULT_DISABLED_MESSAGE =
   "Booking for this section isn't open right now. Please check back soon.";
 
+export const COMING_SOON_MESSAGE = "IPL 2027 fixtures will go live soon.";
+
+/** Sections an admin can hide behind a "coming soon" page. */
+export const HIDEABLE_SECTIONS = ["sports"];
+
 // Small cache so the booking guards don't hit MongoDB on every request.
 const CACHE_TTL_MS = 10_000;
 let cache = { at: 0, map: null };
@@ -36,12 +41,13 @@ export const invalidateSectionCache = () => {
 const toMap = (docs) => {
   const map = new Map();
   SECTION_KEYS.forEach((key) => {
-    map.set(key, { key, bookingEnabled: true, message: "", heroStyle: defaultHeroStyle(key), updatedAt: null });
+    map.set(key, { key, live: true, bookingEnabled: true, message: "", heroStyle: defaultHeroStyle(key), updatedAt: null });
   });
   docs.forEach((doc) => {
     if (!SECTION_KEYS.includes(doc.key)) return;
     map.set(doc.key, {
       key: doc.key,
+      live: doc.live !== false,
       bookingEnabled: doc.bookingEnabled !== false,
       message: doc.message || "",
       heroStyle: resolveHeroStyle(doc.key, doc.heroStyle),
@@ -74,6 +80,11 @@ export const getSectionList = async (options) => {
 export const isSectionBookingEnabled = async (key) => {
   const map = await getSectionMap();
   return map.get(key)?.bookingEnabled !== false;
+};
+
+export const isSectionLive = async (key) => {
+  const map = await getSectionMap();
+  return map.get(key)?.live !== false;
 };
 
 export const getSectionMessage = async (key) => {

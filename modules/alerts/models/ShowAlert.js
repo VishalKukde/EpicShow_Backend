@@ -9,7 +9,7 @@ const showAlertSchema = new mongoose.Schema(
   {
     _id: { type: String, required: true },
     user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
-    type: { type: String, enum: ["soldout", "release"], required: true },
+    type: { type: String, enum: ["soldout", "release", "launch"], required: true },
     category: { type: String, enum: ["movie", "sport", "gaming"], required: true },
     itemId: { type: String, required: true },
     // Movies only: one film has many shows.

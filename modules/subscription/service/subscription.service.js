@@ -56,6 +56,19 @@ export function getPlanBillingDetails(cycle = "monthly") {
   };
 }
 
+/** When a plan bought now would end. Days left on a cancelled plan are kept. */
+export async function getNewPlanEndDate(userId, durationDays, { now = new Date(), session = null } = {}) {
+  const cancelledWithTimeLeft = await Subscription.findOne({
+    userId: normalizeObjectId(userId),
+    status: "cancelled",
+    endDate: { $gt: now },
+  })
+    .sort({ endDate: -1 })
+    .session(session);
+
+  return addDays(cancelledWithTimeLeft?.endDate || now, durationDays);
+}
+
 export async function syncMembership(userId, options = {}) {
   const normalizedUserId = normalizeObjectId(userId);
   const now = options.now || new Date();
@@ -90,7 +103,14 @@ export async function createSubscription(userId, plan = "pro", options = {}) {
   const session = options.session;
   const now = options.startDate || new Date();
   const durationDays = Number(options.durationDays || DEFAULT_DURATION_DAYS);
-  const endDate = options.endDate || addDays(now, durationDays);
+
+  // A plan that has ended stays "active" until the hourly expiry job runs, and the
+  // one-active-plan index would then reject this paid purchase. Close it here.
+  await Subscription.updateMany(
+    { userId: normalizedUserId, status: "active", endDate: { $lte: now } },
+    { $set: { status: "expired", "metadata.expiredAt": now } },
+    { session }
+  );
 
   const existingActive = await Subscription.findOne({
     userId: normalizedUserId,
@@ -103,6 +123,9 @@ export async function createSubscription(userId, plan = "pro", options = {}) {
     error.statusCode = 409;
     throw error;
   }
+
+  const endDate =
+    options.endDate || (await getNewPlanEndDate(normalizedUserId, durationDays, { now, session }));
 
   try {
     const [subscription] = await Subscription.create(
@@ -148,11 +171,12 @@ export async function cancelSubscription(userId, options = {}) {
     {
       $set: {
         status: "cancelled",
-        metadata: {
-          ...(options.metadata || {}),
-          cancelledAt: now,
-          cancelReason: options.reason || "user_requested",
-        },
+        // Set field by field, so the payment method and billing cycle are kept.
+        ...Object.fromEntries(
+          Object.entries(options.metadata || {}).map(([key, value]) => [`metadata.${key}`, value])
+        ),
+        "metadata.cancelledAt": now,
+        "metadata.cancelReason": options.reason || "user_requested",
       },
     },
     { new: true, session }

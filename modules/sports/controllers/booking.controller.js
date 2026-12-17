@@ -174,7 +174,7 @@ export const getSportSeatStatus = async (req, res) => {
   try {
     const { matchId } = req.params;
     const sport = mongoose.isValidObjectId(matchId) ? await Sport.findById(matchId) : null;
-    if (!sport) {
+    if (!sport || sport.hidden) {
       return res.status(404).json({ message: "Sport match not found" });
     }
 

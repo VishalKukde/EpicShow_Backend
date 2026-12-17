@@ -98,6 +98,21 @@ export const notifySeatFreed = async ({ userId, bookingId, category }) => {
   });
 };
 
+/** Sports was switched on: tell everyone who asked to be told. */
+export const sendSportsLaunchAlerts = async () => {
+  const pending = await ShowAlert.find({ type: "launch", category: "sport", notifiedAt: null }).lean();
+  if (!pending.length) return;
+
+  await deliverAll(pending, {
+    type: "launch_alert",
+    title: "IPL 2027 fixtures are live",
+    message: "Matches are now open for booking. Pick your match and choose your seats.",
+    rows: [["Tournament", "IPL 2027"]],
+    path: "/sports",
+    linkLabel: "See fixtures",
+  });
+};
+
 export const sendReleaseAlerts = async (now = new Date()) => {
   const pending = await ShowAlert.find({ type: "release", notifiedAt: null }).lean();
   if (!pending.length) return;

@@ -591,11 +591,12 @@ export async function searchSportsInDb({ query = null, limit = 5 } = {}) {
       return { found: false, count: 0, items: [], message: "Database not connected." };
     }
 
-    let mongoQuery = {};
+    let mongoQuery = { hidden: { $ne: true } };
 
     if (query && typeof query === "string" && query.trim()) {
       const cleanQuery = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").trim();
       mongoQuery = {
+        hidden: { $ne: true },
         $or: [
           { teamA: { $regex: cleanQuery, $options: "i" } },
           { teamB: { $regex: cleanQuery, $options: "i" } },

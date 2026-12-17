@@ -45,7 +45,7 @@ const seedSportsIfEmpty = async () => {
 export const getSports = async (_req, res) => {
   try {
     await seedSportsIfEmpty();
-    const sports = await Sport.find().sort({ createdAt: -1 });
+    const sports = await Sport.find({ hidden: { $ne: true } }).sort({ createdAt: -1 });
     res.json(sports);
   } catch (err) {
     console.error("Failed to fetch sports.:", err);
@@ -53,10 +53,20 @@ export const getSports = async (_req, res) => {
   }
 };
 
+// Admin: every match, hidden ones included.
+export const getAllSportsForAdmin = async (_req, res) => {
+  try {
+    res.json(await Sport.find().sort({ createdAt: -1 }));
+  } catch (err) {
+    console.error("Failed to fetch sports for admin:", err);
+    res.status(500).json({ message: "Failed to fetch sports." });
+  }
+};
+
 export const getSportById = async (req, res) => {
   try {
     const sport = await Sport.findById(req.params.id);
-    if (!sport) {
+    if (!sport || sport.hidden) {
       return res.status(404).json({ message: "Sport match not found" });
     }
     res.json(sport);
@@ -127,6 +137,13 @@ export const updateSport = async (req, res) => {
 
     if (body.date !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(sport.date)) {
       return res.status(400).json({ message: "Date must be in YYYY-MM-DD format" });
+    }
+
+    if (body.hidden !== undefined) {
+      if (typeof body.hidden !== "boolean") {
+        return res.status(400).json({ message: "hidden must be true or false" });
+      }
+      sport.hidden = body.hidden;
     }
 
     if (body.prices && typeof body.prices === "object") {

@@ -101,6 +101,12 @@ const sportSchema = new Schema(
             type: priceSchema,
             default: () => ({ standard: 300, premium: 450, vip: 600 }),
         },
+        /** Hidden matches stay in the database and in sold tickets, but customers can't see or book them. */
+        hidden: {
+            type: Boolean,
+            default: false,
+            index: true,
+        },
     },
     { timestamps: true }
 );

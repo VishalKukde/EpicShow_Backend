@@ -48,6 +48,7 @@ const loadBookableMatch = async (matchId, session = null) => {
     ? await Sport.findById(matchId).session(session)
     : null;
   if (!sport) throw createHttpError("Sport match not found", 404);
+  if (sport.hidden) throw createHttpError("This match isn't open for booking.", 403);
 
   const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
   if (sport.date < today) {

@@ -17,6 +17,13 @@ export const recordPaymentOrder = ({ orderId, userId, purpose, refId = null, amo
     amountPaise,
   });
 
+/** The signature Razorpay gives for a successful payment on an order. */
+export const signPaymentOrder = (orderId, paymentId) =>
+  crypto
+    .createHmac("sha256", process.env.RAZORPAY_SECRET)
+    .update(`${orderId}|${paymentId}`)
+    .digest("hex");
+
 /**
  * Check a Razorpay checkout response against the recorded order and use it up.
  * Each order can be consumed exactly once. Pass the transaction `session` so that
@@ -34,10 +41,7 @@ export const consumePaymentOrder = async ({
 }) => {
   if (!orderId || !paymentId || !signature) throw fail("Missing payment details");
 
-  const expected = crypto
-    .createHmac("sha256", process.env.RAZORPAY_SECRET)
-    .update(`${orderId}|${paymentId}`)
-    .digest("hex");
+  const expected = signPaymentOrder(orderId, paymentId);
 
   const given = Buffer.from(String(signature));
   if (given.length !== expected.length || !crypto.timingSafeEqual(given, Buffer.from(expected))) {

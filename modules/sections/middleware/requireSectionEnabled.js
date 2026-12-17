@@ -1,4 +1,5 @@
 import {
+  COMING_SOON_MESSAGE,
   DEFAULT_DISABLED_MESSAGE,
   getSectionMap,
 } from "../service/section.service.js";
@@ -11,6 +12,15 @@ export const requireSectionEnabled = (key) => async (req, res, next) => {
   try {
     const map = await getSectionMap();
     const section = map.get(key);
+
+    // A section that is not live yet cannot be booked, even by someone with an old link.
+    if (section && section.live === false) {
+      return res.status(403).json({
+        message: COMING_SOON_MESSAGE,
+        sectionDisabled: true,
+        section: key,
+      });
+    }
 
     if (section && section.bookingEnabled === false) {
       return res.status(403).json({

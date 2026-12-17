@@ -15,6 +15,14 @@ const sectionSettingSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    /**
+     * Whether the section is shown to customers at all. When false the storefront shows
+     * a "coming soon" page instead (sports only for now).
+     */
+    live: {
+      type: Boolean,
+      default: true,
+    },
     message: {
       type: String,
       default: "",
