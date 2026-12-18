@@ -7,24 +7,24 @@ import { eventSchedule, getSales, tierKey, toEventView, venueLabel } from "../se
 const PUBLISH_STATUSES = ["draft", "approved"];
 const MAX_TIERS = 10;
 
-const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
+export const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
 
 const sendError = (res, error, fallback) => {
   if (!error.statusCode) console.error(error);
   res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : fallback });
 };
 
-const text = (value, label, { required = false, max = 200 } = {}) => {
+export const text = (value, label, { required = false, max = 200 } = {}) => {
   const out = String(value ?? "").trim();
   if (required && !out) throw fail(`${label} is required`);
   if (out.length > max) throw fail(`${label} is too long (max ${max} characters)`);
   return out;
 };
 
-const list = (value, label, max = 300) =>
+export const list = (value, label, max = 300) =>
   (Array.isArray(value) ? value : []).slice(0, 30).map((item) => text(item, label, { max })).filter(Boolean);
 
-const imagePath = (value, label) => {
+export const imagePath = (value, label) => {
   const out = text(value, label, { max: 1000 });
   if (out && !/^(https:\/\/|\/(?!\/))/.test(out)) {
     throw fail(`${label} must be an https:// link or a /assets/... path`);
@@ -38,7 +38,7 @@ const dateValue = (value, label) => {
   return date;
 };
 
-const parseTiers = (value) => {
+export const parseTiers = (value) => {
   if (!Array.isArray(value) || !value.length) throw fail("Add at least one ticket type");
   if (value.length > MAX_TIERS) throw fail(`Up to ${MAX_TIERS} ticket types are allowed`);
 
@@ -105,7 +105,7 @@ const parseEvent = (body = {}) => {
   };
 };
 
-const slugFor = (title) =>
+export const slugFor = (title) =>
   `${title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "event"}-${crypto
     .randomBytes(3)
     .toString("hex")}`;
@@ -128,7 +128,13 @@ const adminView = (event, sales) => {
 
 export const listAdminEvents = async (req, res) => {
   try {
-    const events = await Event.find().sort({ startDateTime: -1 }).lean();
+    // Organizer listings join this screen once they have passed review; before
+    // that they may be incomplete drafts and live in Listing Approvals instead.
+    const events = await Event.find({
+      lifecycle: { $nin: ["draft", "submitted", "under_review", "changes_requested", "rejected", "archived"] },
+    })
+      .sort({ startDateTime: -1 })
+      .lean();
     const sales = await getSales(events.map((event) => event._id));
     res.json({ events: events.map((event) => adminView(event, sales)), categories: EVENT_CATEGORIES });
   } catch (error) {
@@ -148,37 +154,52 @@ export const createAdminEvent = async (req, res) => {
   }
 };
 
+/**
+ * Saves edits to an event that may already have sold tickets: sold tiers cannot
+ * be removed or shrunk below their sales, and issued tickets follow a reschedule.
+ * Shared with the organizer listing flow. Returns how many bookings were moved.
+ */
+export const saveEventChanges = async (event, data) => {
+  const id = String(event._id);
+  const sold = (await getSales([id])).get(id);
+
+  for (const tier of event.ticketTypes) {
+    const count = sold?.tiers.get(tierKey(tier)) || 0;
+    if (!count) continue;
+    const next = (data.ticketTypes || []).find((item) => item.key === tierKey(tier));
+    if (!next) throw fail(`"${tier.name}" has ${count} sold tickets and cannot be removed`, 409);
+    if (next.totalSeats < count) {
+      throw fail(`"${tier.name}" already sold ${count} tickets; the quantity cannot go below that`, 409);
+    }
+  }
+
+  const before = { ...eventSchedule(event), cinemaId: venueLabel(event) };
+  event.set(data);
+  await event.save();
+  const after = { ...eventSchedule(event), cinemaId: venueLabel(event) };
+
+  // Tickets already issued follow the event when it is rescheduled or moved.
+  if (before.date !== after.date || before.slot !== after.slot || before.cinemaId !== after.cinemaId) {
+    const result = await Booking.updateMany(
+      { showType: "event", itemId: id, status: { $in: ["pending", "paid"] } },
+      { $set: after }
+    );
+    return result.modifiedCount;
+  }
+  return 0;
+};
+
 export const updateAdminEvent = async (req, res) => {
   try {
     const event = await findEvent(req.params.id);
     const data = parseEvent(req.body);
     const id = String(event._id);
-    const sold = (await getSales([id])).get(id);
 
-    for (const tier of event.ticketTypes) {
-      const count = sold?.tiers.get(tierKey(tier)) || 0;
-      if (!count) continue;
-      const next = data.ticketTypes.find((item) => item.key === tierKey(tier));
-      if (!next) throw fail(`"${tier.name}" has ${count} sold tickets and cannot be removed`, 409);
-      if (next.totalSeats < count) {
-        throw fail(`"${tier.name}" already sold ${count} tickets; the quantity cannot go below that`, 409);
-      }
-    }
+    // An organizer listing is published and hidden only through its approval
+    // lifecycle, never by this form's draft/published switch.
+    if (event.lifecycle) data.status = event.status;
 
-    const before = { ...eventSchedule(event), cinemaId: venueLabel(event) };
-    event.set(data);
-    await event.save();
-    const after = { ...eventSchedule(event), cinemaId: venueLabel(event) };
-
-    // Tickets already issued follow the event when it is rescheduled or moved.
-    let movedBookings = 0;
-    if (before.date !== after.date || before.slot !== after.slot || before.cinemaId !== after.cinemaId) {
-      const result = await Booking.updateMany(
-        { showType: "event", itemId: id, status: { $in: ["pending", "paid"] } },
-        { $set: after }
-      );
-      movedBookings = result.modifiedCount;
-    }
+    const movedBookings = await saveEventChanges(event, data);
 
     res.json({ ...adminView(event.toObject(), await getSales([id])), movedBookings });
   } catch (error) {

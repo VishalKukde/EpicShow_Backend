@@ -54,6 +54,10 @@ import { initializeNotificationWorker } from "./modules/notifications/workers/no
 import alertRoutes from "./modules/alerts/routes/alert.routes.js";
 import { registerAlertListeners } from "./modules/alerts/listeners.js";
 import { startReminderJob } from "./modules/alerts/jobs/reminder.job.js";
+import organizerRoutes from "./modules/organizer/routes/organizer.routes.js";
+import scannerRoutes from "./modules/organizer/routes/scanner.routes.js";
+import adminMarketplaceRoutes from "./modules/organizer/routes/admin-marketplace.routes.js";
+import { startListingLifecycleJob } from "./modules/organizer/jobs/listing-lifecycle.job.js";
 import dns from "dns";
 
 const app = express();
@@ -172,6 +176,9 @@ app.use("/", alertRoutes);
 app.use("/", splitRoutes);
 app.use("/tmdb", tmdbRoutes);
 app.use("/chat", chatRoutes);
+app.use("/admin/marketplace", adminMarketplaceRoutes);
+app.use("/organizer", organizerRoutes);
+app.use("/scanner", scannerRoutes);
 app.use("/admin", adminRoutes);
 app.use("/refunds", refundRoutes);
 app.use("/referrals", referralRoutes);
@@ -209,6 +216,7 @@ server.listen(process.env.PORT || 5000, () => {
   startSubscriptionExpiryJob();
   startBookingExpiryJob();
   startReminderJob();
+  startListingLifecycleJob();
   startReferralRewardJob();
   initializeKnowledgeBase();
   initializeNotificationWorker();

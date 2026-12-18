@@ -7,7 +7,31 @@ export const EVENT_CATEGORIES = [
   "conference",
   "festival",
   "comedy",
+  "sports",
+  "screening",
   "other",
+]
+
+export const LISTING_TYPES = ["event", "sports", "gaming", "movie"];
+
+/**
+ * Marketplace state of an organizer listing. `status` stays the field every
+ * public query reads: it is "approved" only while the lifecycle is published
+ * (or completed), so unapproved listings can never show up for customers.
+ */
+export const LISTING_LIFECYCLES = [
+  "draft",
+  "submitted",
+  "under_review",
+  "changes_requested",
+  "rejected",
+  "approved",
+  "scheduled",
+  "published",
+  "disabled",
+  "cancelled",
+  "completed",
+  "archived",
 ]
 
 export const EVENT_STATUSES = [
@@ -162,6 +186,46 @@ const eventSchema = new Schema(
       type: Boolean,
       default: false,
     },
+
+    // ---- Marketplace (organizer listings). Absent on platform-owned events. ----
+    organizationId: { type: Schema.Types.ObjectId, ref: "Organization", default: null, index: true },
+    listingType: { type: String, enum: LISTING_TYPES, default: "event" },
+    lifecycle: { type: String, enum: LISTING_LIFECYCLES, index: true },
+    /** Category-specific fields, validated per listingType before saving. */
+    details: { type: Schema.Types.Mixed, default: undefined },
+    trailerUrl: { type: String, default: "" },
+    refundPolicy: { type: String, default: "" },
+    terms: { type: String, default: "" },
+    supportContact: { type: String, default: "" },
+    publishAt: { type: Date, default: null },
+    bookingOpensAt: { type: Date, default: null },
+    bookingClosesAt: { type: Date, default: null },
+    disabledBy: { type: String, default: null },
+    review: {
+      submittedAt: { type: Date, default: null },
+      reviewedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
+      reviewedAt: { type: Date, default: null },
+      comment: { type: String, default: "" },
+    },
+    reviewHistory: {
+      type: [
+        {
+          _id: false,
+          action: String,
+          from: String,
+          to: String,
+          by: { type: Schema.Types.ObjectId, ref: "User" },
+          byName: String,
+          role: String,
+          comment: String,
+          at: Date,
+        },
+      ],
+      default: undefined,
+    },
+    /** Edits to a live listing that wait for admin approval; the live fields stay as approved. */
+    pendingChanges: { type: Schema.Types.Mixed, default: undefined },
+    cancellationRequest: { type: Schema.Types.Mixed, default: undefined },
   },
   {
     timestamps: true,

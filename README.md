@@ -160,3 +160,14 @@ EpicShow_Backend/
 
 - Redis is a core part of the booking experience, not just an optional cache.
 - For safer local sharing, replace any sample secrets in `.env.example` before committing or deploying.
+
+## Organizer marketplace
+
+EpicShow supports multiple organizers alongside the platform admin. Platform role is `user | organizer | admin`; an organizer's place in a business is a separate `OrganizationMember` record (`owner`, `manager`, `event_manager`, `checkin_staff`, `finance_manager`), so one person can belong to several organizations.
+
+- **Code:** `modules/organizer/` (models, services, controllers, routes, `jobs/listing-lifecycle.job.js`). Organizer listings reuse the existing `Event` model (extra optional fields: `organizationId`, `lifecycle`, `listingType`, `details`, review history). Platform-owned events are unchanged.
+- **Routes:** `/organizer/*` (signed-in member of an organization, scoped by the `x-organization-id` header, which can only choose between memberships the user really holds) and `/admin/marketplace/*` (admin only).
+- **Public visibility:** only `lifecycle: published|completed` listings carry `status: "approved"`; every public query already filters on that field.
+- **No new environment variables. No migration needed:** existing events have no `lifecycle` and behave as before. The notification `type` enum gained `marketplace`; `PlatformSetting` gained an optional `marketplace` block (default commission, reapproval fields) that is created on first save.
+- **Commission:** nothing is hard-coded. The default is 0% until an admin sets one under Platform Settings → Marketplace or per organizer.
+- **Tests:** `tests/organizer-marketplace.integration.mjs` (see the header for how to run; uses an in-memory MongoDB).

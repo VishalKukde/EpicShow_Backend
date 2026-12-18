@@ -26,10 +26,17 @@ export const eventSchedule = (event) => {
 
 export const venueLabel = (event) => [event.venue, event.city].filter(Boolean).join(", ");
 
-export const isBookable = (event) =>
-  event.status === "approved" &&
-  event.bookingOpen !== false &&
-  new Date(event.startDateTime).getTime() > Date.now();
+export const isBookable = (event) => {
+  const now = Date.now();
+  return (
+    event.status === "approved" &&
+    event.bookingOpen !== false &&
+    new Date(event.startDateTime).getTime() > now &&
+    // Organizer listings may restrict when sales run; older events have neither.
+    (!event.bookingOpensAt || new Date(event.bookingOpensAt).getTime() <= now) &&
+    (!event.bookingClosesAt || new Date(event.bookingClosesAt).getTime() > now)
+  );
+};
 
 /**
  * Tickets sold per event and tier, counted from paid bookings, so a cancellation
@@ -62,8 +69,12 @@ export const getSales = async (eventIds, session = null) => {
 };
 
 /** The event as the apps read it: live availability plus the derived fields. */
+// Review notes and unapproved edits are for the organizer and admins only.
+const INTERNAL_FIELDS = ["review", "reviewHistory", "pendingChanges", "cancellationRequest", "disabledBy"];
+
 export const toEventView = (doc, sales) => {
-  const event = typeof doc.toObject === "function" ? doc.toObject() : doc;
+  const event = { ...(typeof doc.toObject === "function" ? doc.toObject() : doc) };
+  for (const field of INTERNAL_FIELDS) delete event[field];
   const sold = sales?.get(String(event._id));
   const ticketTypes = (event.ticketTypes || []).map((tier) => {
     const key = tierKey(tier);

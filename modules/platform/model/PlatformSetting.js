@@ -42,6 +42,14 @@ const platformSettingSchema = new mongoose.Schema(
     /** Turn new sign-ups on or off without a deploy. */
     registrationEnabled: { type: Boolean, default: true },
 
+    /** Organizer marketplace rules. Read through the organizer settings service. */
+    marketplace: {
+      /** Percent of net sales kept by the platform when an organizer has no rate of their own. */
+      commissionRate: { type: Number, default: 0, min: 0, max: 100 },
+      /** Listing fields whose change on a live listing needs admin approval. */
+      reapprovalFields: { type: [String], default: undefined },
+    },
+
     updatedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
