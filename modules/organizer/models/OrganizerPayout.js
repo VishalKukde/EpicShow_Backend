@@ -18,6 +18,10 @@ const payoutSchema = new Schema(
     deductions: { type: Number, default: 0 },
     deductionNote: { type: String, default: "" },
     netPayable: { type: Number, default: 0 },
+    /** Commission invoice number, assigned when the settlement is created. */
+    invoiceNumber: { type: String, default: undefined, unique: true, sparse: true },
+    /** True when the settlement was created by the scheduled job, not by an admin. */
+    auto: { type: Boolean, default: false },
     status: { type: String, enum: PAYOUT_STATUSES, default: "pending", index: true },
     reference: { type: String, default: "", trim: true },
     note: { type: String, default: "" },

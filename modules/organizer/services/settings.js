@@ -41,6 +41,11 @@ const shape = (doc) => {
   const rate = Number(stored.commissionRate);
   return {
     commissionRate: Number.isFinite(rate) ? Math.min(Math.max(rate, 0), 100) : 0,
+    autoSettle: {
+      enabled: Boolean(stored.autoSettle?.enabled),
+      frequency: stored.autoSettle?.frequency === "monthly" ? "monthly" : "weekly",
+      graceDays: Math.min(Math.max(Number.parseInt(stored.autoSettle?.graceDays, 10) || 0, 0), 30),
+    },
     reapprovalFields: Array.isArray(stored.reapprovalFields)
       ? stored.reapprovalFields.filter((field) => REVIEWABLE_FIELDS.includes(field))
       : DEFAULT_REAPPROVAL_FIELDS,
@@ -60,6 +65,18 @@ export const saveMarketplaceSettings = async (body, adminId) => {
       throw Object.assign(new Error("Commission must be between 0 and 100 percent"), { statusCode: 400 });
     }
     next.commissionRate = Math.round(rate * 100) / 100;
+  }
+  if (body?.autoSettle && typeof body.autoSettle === "object") {
+    const a = body.autoSettle;
+    const grace = Number.parseInt(a.graceDays, 10);
+    if (a.graceDays !== undefined && (!Number.isFinite(grace) || grace < 0 || grace > 30)) {
+      throw Object.assign(new Error("Waiting days must be between 0 and 30"), { statusCode: 400 });
+    }
+    next.autoSettle = {
+      enabled: a.enabled === undefined ? current.autoSettle.enabled : Boolean(a.enabled),
+      frequency: a.frequency === "monthly" ? "monthly" : a.frequency === "weekly" ? "weekly" : current.autoSettle.frequency,
+      graceDays: a.graceDays === undefined ? current.autoSettle.graceDays : grace,
+    };
   }
   if (Array.isArray(body?.reapprovalFields)) {
     next.reapprovalFields = REVIEWABLE_FIELDS.filter((field) => body.reapprovalFields.includes(field));

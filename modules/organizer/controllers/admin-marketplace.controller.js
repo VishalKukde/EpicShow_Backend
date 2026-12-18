@@ -12,6 +12,9 @@ import { fail } from "../services/access.js";
 import { audit } from "../services/audit.js";
 import { moveListing } from "../services/lifecycle.js";
 import { notifyOrganization } from "../services/notify.js";
+import { refundListingBookings } from "../services/cancellation.js";
+import { createSettlement, runAutoSettlement } from "../services/settlement.js";
+import { renderInvoice } from "../services/invoice.js";
 import { computePayout, earningsFor, money, orgListingIds, refundAdjustments, salesSummary, trend } from "../services/finance.js";
 import { escapeRegex, handle, idOf, listingView, orgView, pageOf } from "./organizer.controller.js";
 
@@ -237,7 +240,23 @@ export const reviewListing = handle(async (req, res) => {
     });
   }
 
-  res.json({ listing: listingView(updated.toObject(), await getSales([updated._id])) });
+  let refunds = null;
+  if (action === "cancel") {
+    refunds = await refundListingBookings(updated, { reason: comment });
+    await audit({ actor, organizationId: event.organizationId, resourceType: "listing", resourceId: event._id, resourceLabel: event.title, action: "listing.refunds_issued", after: refunds });
+    await notifyOrganization(event.organizationId, { title: "Refunds issued", message: `${refunds.refunded} booking(s) of "${event.title}" were refunded to buyers (₹${refunds.amount}).${refunds.failed ? ` ${refunds.failed} could not be refunded and will be retried.` : ""}`, key: `refunds:${event._id}:${Date.now()}` });
+  }
+
+  res.json({ listing: listingView(updated.toObject(), await getSales([updated._id])), refunds });
+});
+
+/** POST /admin/marketplace/listings/:id/refund-all: retries refunds for a cancelled listing. */
+export const retryListingRefunds = handle(async (req, res) => {
+  const event = idOf(req.params.id) ? await Event.findOne({ _id: req.params.id, lifecycle: "cancelled" }) : null;
+  if (!event) throw fail("Only cancelled listings can be refunded", 404);
+  const refunds = await refundListingBookings(event, { reason: "The event was cancelled" });
+  await audit({ actor: adminActor(req), organizationId: event.organizationId, resourceType: "listing", resourceId: event._id, resourceLabel: event.title, action: "listing.refunds_retried", after: refunds });
+  res.json({ refunds });
 });
 
 // ---------- organizers ----------
@@ -434,42 +453,27 @@ export const listPayouts = handle(async (req, res) => {
 export const generatePayout = handle(async (req, res) => {
   const org = idOf(req.body.organizationId) ? await Organization.findById(req.body.organizationId) : null;
   if (!org) throw fail("Organizer not found", 404);
-  const from = new Date(req.body.periodStart);
-  const to = new Date(req.body.periodEnd);
-  if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || to <= from) throw fail("Choose a valid settlement period");
-  if (to.getTime() > Date.now()) throw fail("A settlement period cannot end in the future");
-
-  const overlap = await OrganizerPayout.exists({ organizationId: org._id, status: { $ne: "cancelled" }, periodStart: { $lt: to }, periodEnd: { $gt: from } });
-  if (overlap) throw fail("Part of this period is already in another settlement", 409);
-
-  const deductions = Number(req.body.deductions || 0);
-  if (!Number.isFinite(deductions) || deductions < 0) throw fail("Deductions must be zero or more");
-
-  const ids = await orgListingIds(org._id);
-  const sales = await salesSummary(ids, { from, to });
-  const refunds = await refundAdjustments(ids, { from, to });
-  const rate = await commissionRateFor(org);
-  const { commission, netPayable } = computePayout({ grossSales: sales.grossSales, refundAdjustments: refunds, rate, deductions });
-  if (!sales.bookings && !refunds) throw fail("There are no sales in this period to settle", 409);
-
-  const payout = await OrganizerPayout.create({
-    organizationId: org._id,
-    periodStart: from,
-    periodEnd: to,
-    bookingCount: sales.bookings,
-    ticketCount: sales.tickets,
-    grossSales: sales.grossSales,
-    refundAdjustments: refunds,
-    commissionRate: rate,
-    commission,
-    deductions,
+  const payout = await createSettlement({
+    org,
+    from: new Date(req.body.periodStart),
+    to: new Date(req.body.periodEnd),
+    deductions: Number(req.body.deductions || 0),
     deductionNote: text(req.body.deductionNote, "Deduction note", { max: 300 }),
-    netPayable,
-    createdBy: req.user._id,
-    history: [{ status: "pending", at: new Date(), by: req.user._id, note: "Created" }],
+    actor: adminActor(req),
   });
-  await audit({ actor: adminActor(req), organizationId: org._id, resourceType: "payout", resourceId: payout._id, resourceLabel: org.name, action: "payout.created", after: { gross: sales.grossSales, commission, netPayable, rate } });
   res.status(201).json({ payout });
+});
+
+/** GET /admin/marketplace/payouts/:id/invoice */
+export const payoutInvoice = handle(async (req, res) => {
+  const payout = idOf(req.params.id) ? await OrganizerPayout.findById(req.params.id) : null;
+  if (!payout) throw fail("Settlement not found", 404);
+  res.type("html").send(await renderInvoice(payout));
+});
+
+/** POST /admin/marketplace/payouts/run-auto: run the scheduled settlement now. */
+export const runAutoNow = handle(async (req, res) => {
+  res.json(await runAutoSettlement());
 });
 
 const NEXT = { pending: ["processing", "cancelled"], processing: ["paid", "failed"], failed: ["processing", "cancelled"], paid: [], cancelled: [] };

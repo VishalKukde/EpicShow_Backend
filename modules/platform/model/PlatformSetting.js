@@ -48,6 +48,12 @@ const platformSettingSchema = new mongoose.Schema(
       commissionRate: { type: Number, default: 0, min: 0, max: 100 },
       /** Listing fields whose change on a live listing needs admin approval. */
       reapprovalFields: { type: [String], default: undefined },
+      /** Scheduled settlements. They only create pending records; money is still paid out by an admin. */
+      autoSettle: {
+        enabled: { type: Boolean, default: false },
+        frequency: { type: String, enum: ["weekly", "monthly"], default: "weekly" },
+        graceDays: { type: Number, default: 3, min: 0, max: 30 },
+      },
     },
 
     updatedBy: {

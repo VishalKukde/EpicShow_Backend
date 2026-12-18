@@ -17,6 +17,9 @@ import { getMarketplaceSettings, commissionRateFor } from "../services/settings.
 import { moveListing } from "../services/lifecycle.js";
 import { changedFields, parseListing } from "../services/listing.js";
 import { notifyAdmins, notifyOne } from "../services/notify.js";
+import OrganizerPayout from "../models/OrganizerPayout.js";
+import { renderInvoice } from "../services/invoice.js";
+import { refundBooking, wasCheckedIn } from "../services/cancellation.js";
 import { earningsFor, money, salesSummary, trend } from "../services/finance.js";
 
 export const handle = (fn) => async (req, res) => {
@@ -468,6 +471,22 @@ const csvCell = (value) => {
   return `"${safe.replace(/"/g, '""')}"`;
 };
 
+/** POST /organizer/bookings/:id/refund { reason }: cancel one paid booking and refund the buyer's wallet. */
+export const refundOneBooking = handle(async (req, res) => {
+  const booking = idOf(req.params.id) ? await Booking.findOne({ _id: req.params.id, showType: "event" }) : null;
+  const event = booking ? await Event.findOne({ $and: [listingScope(req), { _id: booking.itemId }] }).select("title organizationId") : null;
+  if (!booking || !event) throw fail("Booking not found", 404);
+  if (booking.status !== "paid") throw fail("Only paid bookings can be refunded", 409);
+  const reason = String(req.body.reason || "").trim().slice(0, 300);
+  if (reason.length < 3) throw fail("Tell the buyer why the booking is being refunded");
+  if (await wasCheckedIn(booking._id)) throw fail("These tickets were already used for entry, so the booking cannot be refunded", 409);
+
+  const outcome = await refundBooking(booking._id, { reason, title: event.title });
+  if (!outcome.refunded) throw fail(outcome.reason === "failed" ? "The refund could not be completed. Try again." : "This booking was just changed. Reload and check.", 409);
+  await audit({ actor: actorOf(req), organizationId: req.org._id, resourceType: "booking", resourceId: booking._id, resourceLabel: event.title, action: "booking.refunded", after: { amount: outcome.amount, reason } });
+  res.json({ ok: true, amount: outcome.amount });
+});
+
 export const exportBookings = handle(async (req, res) => {
   const { rows } = await bookingRows(req, { limit: MAX_EXPORT });
   const head = ["Booking", "Listing", "Date", "Time", "Status", "Tickets", "Amount", "Checked in", "Attendee", "Email"];
@@ -494,12 +513,15 @@ export const checkIn = handle(async (req, res) => {
   if (!booking || booking.showType !== "event") return res.status(404).json({ result: "invalid", reason: "Ticket not found" });
 
   // The listing must belong to this organization and, for staff, be one assigned to them.
-  const event = await Event.findOne({ $and: [listingScope(req), { _id: booking.itemId }] }).select("title").lean();
+  // The listing check and the attendee lookup do not depend on each other, so run them together.
+  const [event, holder] = await Promise.all([
+    Event.findOne({ $and: [listingScope(req), { _id: booking.itemId }] }).select("title").lean(),
+    idOf(booking.userId) ? User.findById(booking.userId).select("name email").lean() : null,
+  ]);
   if (!event) return res.status(403).json({ result: "wrong_event", reason: "This ticket is not for one of your assigned listings" });
   if (!ticket.valid) return res.status(409).json({ result: "invalid", reason: ticket.reason, listing: event.title });
 
   const tickets = Math.max(booking.seatIds?.length || 0, 1);
-  const holder = idOf(booking.userId) ? await User.findById(booking.userId).select("name email").lean() : null;
   const who = { attendee: { name: holder?.name || "Guest", email: maskEmail(holder?.email) }, categories: (booking.tickets || []).map((t) => ({ name: t.name, quantity: t.quantity })) };
   try {
     // The unique booking index makes a second scan fail even if two arrive together.
@@ -685,6 +707,12 @@ export const analytics = handle(async (req, res) => {
   categories.sort((a, b) => b.revenue - a.revenue);
   const cancelled = await Booking.countDocuments({ showType: "event", status: "cancelled", itemId: { $in: listings.map((e) => String(e._id)) } });
   res.json({ ticketCategories: categories.slice(0, 20), cancelledBookings: cancelled });
+});
+
+export const payoutInvoice = handle(async (req, res) => {
+  const payout = idOf(req.params.id) ? await OrganizerPayout.findOne({ _id: req.params.id, organizationId: req.org._id }) : null;
+  if (!payout) throw fail("Settlement not found", 404);
+  res.type("html").send(await renderInvoice(payout));
 });
 
 export const earnings = handle(async (req, res) => {

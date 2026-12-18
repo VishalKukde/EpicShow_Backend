@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import mongoose from "mongoose";
 import Coupon from "../model/Coupon.js";
+import Event from "../../event/models/Event.js";
 import UserCoupon from "../model/UserCoupon.js";
 import {
   calculateOfferDiscount,
@@ -98,6 +99,8 @@ export const resolveCouponDefinition = async (couponId, code, { byCode = true } 
           ? `${dbCoupon.value}% OFF${dbCoupon.maxDiscount ? ` up to ₹${dbCoupon.maxDiscount}` : ""}`
           : `₹${dbCoupon.value} OFF`),
       conditions: dbCoupon.conditions || [],
+      organizationId: dbCoupon.organizationId ? String(dbCoupon.organizationId) : null,
+      listingIds: (dbCoupon.listingIds || []).map(String),
       isDbCoupon: true,
       mongoCouponId: dbCoupon._id,
     };
@@ -108,7 +111,27 @@ export const resolveCouponDefinition = async (couponId, code, { byCode = true } 
   return catalogDef;
 };
 
-const buildEligibility = ({ couponDefinition, status, amount, bookingType }) => {
+/** Why an organizer's coupon cannot be used on this item, or null when it can. */
+export const scopeProblem = (couponDefinition, scope) => {
+  if (!couponDefinition?.organizationId) return null;
+  if (!scope?.itemId || String(scope.organizationId || "") !== couponDefinition.organizationId) {
+    return "Valid only on the organizer's own events";
+  }
+  if (couponDefinition.listingIds?.length && !couponDefinition.listingIds.includes(String(scope.itemId))) {
+    return "Not valid for this event";
+  }
+  return null;
+};
+
+/** Which organization owns the item being bought, so an organizer's coupon can be checked against it. */
+export const loadScope = async (itemId, session) => {
+  const id = normalizeId(itemId);
+  if (!id || !mongoose.Types.ObjectId.isValid(id)) return null;
+  const event = await applySession(Event.findById(id).select("organizationId"), session).lean();
+  return event ? { itemId: id, organizationId: event.organizationId ? String(event.organizationId) : null } : null;
+};
+
+const buildEligibility = ({ couponDefinition, status, amount, bookingType, scope }) => {
   if (status !== USER_COUPON_STATUS.ACTIVE) {
     const isDeactivated = couponDefinition.status && couponDefinition.status !== "active";
     const reason =
@@ -123,6 +146,11 @@ const buildEligibility = ({ couponDefinition, status, amount, bookingType }) => 
       estimatedDiscount: 0,
       ineligibilityReason: reason,
     };
+  }
+
+  const outOfScope = scopeProblem(couponDefinition, scope);
+  if (outOfScope) {
+    return { isEligible: false, estimatedDiscount: 0, ineligibilityReason: outOfScope };
   }
 
   if (bookingType && !couponDefinition.applicableBookingTypes.includes(bookingType)) {
@@ -175,6 +203,7 @@ const serializeCollectedCoupon = (userCoupon, couponDefinition, options = {}) =>
     status: resolvedStatus,
     amount,
     bookingType,
+    scope: options.scope,
   });
 
   return {
@@ -329,6 +358,7 @@ export const getCollectedCouponsForUser = async (userId, options = {}) => {
         return serializeCollectedCoupon(userCoupon, def, {
           amount: options.amount,
           bookingType: options.bookingType,
+          scope: options.scope,
         });
       })
     )
@@ -359,6 +389,7 @@ export const getEligibleCouponsForUser = async (userId, options = {}) => {
   const { grouped } = await getCollectedCouponsForUser(userId, {
     amount,
     bookingType,
+    scope: await loadScope(options.itemId),
   });
 
   return grouped.ACTIVE
@@ -416,6 +447,7 @@ export const resolveCouponApplication = async ({
   couponInput,
   amount,
   bookingType,
+  itemId,
   session,
 }) => {
   if (!couponInput) {
@@ -489,6 +521,11 @@ export const resolveCouponApplication = async ({
       `Coupon is not valid for ${normalizedBookingType} bookings`,
       400
     );
+  }
+
+  if (couponDefinition.organizationId) {
+    const problem = scopeProblem(couponDefinition, await loadScope(itemId, session));
+    if (problem) throw createOfferError(problem, 400);
   }
 
   const bookingAmount = roundCurrency(amount);
@@ -614,4 +651,13 @@ export const getPublicOfferCategory = (categoryId) => {
   }
 
   return category;
+};
+
+/** Collect a coupon by the code its organizer shared. Only active, in-date coupons can be claimed. */
+export const claimCouponByCode = async (userId, code) => {
+  const clean = toUpperCode(code);
+  if (!clean) throw createOfferError("Enter a coupon code", 400);
+  const coupon = await Coupon.findOne({ code: clean }).select("_id").lean();
+  if (!coupon) throw createOfferError("That coupon code was not found", 404);
+  return collectCouponForUser(userId, String(coupon._id));
 };

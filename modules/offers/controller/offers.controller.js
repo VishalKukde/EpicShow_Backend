@@ -1,6 +1,7 @@
 import {
   collectCouponForUser,
   getCollectedCouponsForUser,
+  claimCouponByCode,
   getEligibleCouponsForUser,
   getPublicOfferCategories,
   getPublicOfferCategory,
@@ -103,6 +104,7 @@ export const getEligibleCoupons = async (req, res) => {
     const coupons = await getEligibleCouponsForUser(req.user?.id, {
       amount,
       bookingType,
+      itemId: req.query.itemId,
     });
 
     return res.json({
@@ -113,5 +115,14 @@ export const getEligibleCoupons = async (req, res) => {
     res.status(error.statusCode || 500).json({
       message: error.statusCode ? error.message : "Failed to load eligible coupons",
     });
+  }
+};
+
+export const claimCoupon = async (req, res) => {
+  try {
+    res.json(await claimCouponByCode(req.user?.id, req.body?.code));
+  } catch (error) {
+    console.error(error);
+    res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : "Failed to claim coupon" });
   }
 };

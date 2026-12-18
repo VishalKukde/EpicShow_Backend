@@ -58,6 +58,7 @@ import organizerRoutes from "./modules/organizer/routes/organizer.routes.js";
 import scannerRoutes from "./modules/organizer/routes/scanner.routes.js";
 import adminMarketplaceRoutes from "./modules/organizer/routes/admin-marketplace.routes.js";
 import { startListingLifecycleJob } from "./modules/organizer/jobs/listing-lifecycle.job.js";
+import { startAutoSettlementJob } from "./modules/organizer/jobs/auto-settlement.job.js";
 import dns from "dns";
 
 const app = express();
@@ -217,6 +218,7 @@ server.listen(process.env.PORT || 5000, () => {
   startBookingExpiryJob();
   startReminderJob();
   startListingLifecycleJob();
+  startAutoSettlementJob();
   startReferralRewardJob();
   initializeKnowledgeBase();
   initializeNotificationWorker();

@@ -135,6 +135,7 @@ export const createShowPaymentHandlers = ({
         couponInput: coupon,
         amount: total,
         bookingType: showType,
+        itemId: show.itemId,
         session,
       });
       total -= couponApplication.discountAmount;

@@ -88,6 +88,10 @@ const couponSchema = new mongoose.Schema(
       default: "active",
       index: true,
     },
+    /** Set for coupons an organizer made: they only work on that organizer's events. */
+    organizationId: { type: mongoose.Schema.Types.ObjectId, ref: "Organization", default: null, index: true },
+    /** Optional narrowing to specific listings. Empty means every listing of the organization. */
+    listingIds: { type: [mongoose.Schema.Types.ObjectId], default: [] },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",

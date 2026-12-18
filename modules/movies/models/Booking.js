@@ -60,6 +60,10 @@ const BookingSchema = new mongoose.Schema({
   },
 
   showType: String,
+  /** Set when an organizer or admin cancels a paid event booking and refunds it to the wallet. */
+  cancelledAt: Date,
+  cancelReason: String,
+  refundedAmount: { type: Number, default: 0 },
   createdAt: {
     type: Date,
     default: Date.now

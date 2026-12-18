@@ -25,7 +25,10 @@ router.get("/settings", a.getSettings);
 router.patch("/settings", a.updateSettings);
 
 router.get("/payouts", a.listPayouts);
+router.post("/listings/:id/refund-all", a.retryListingRefunds);
 router.post("/payouts/generate", a.generatePayout);
+router.post("/payouts/run-auto", a.runAutoNow);
+router.get("/payouts/:id/invoice", a.payoutInvoice);
 router.post("/payouts/:id/status", a.setPayoutStatus);
 
 router.get("/audit-logs", a.listAuditLogs);

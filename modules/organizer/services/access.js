@@ -21,6 +21,8 @@ export const PERMISSIONS = [
   "payout.view",
   "report.export",
   "team.manage",
+  "coupon.manage",
+  "refund.manage",
 ];
 
 const OPERATIONS = [
@@ -37,7 +39,7 @@ const OPERATIONS = [
 
 export const ROLE_PERMISSIONS = {
   owner: PERMISSIONS,
-  manager: [...OPERATIONS, "payout.view", "report.export"],
+  manager: [...OPERATIONS, "payout.view", "report.export", "coupon.manage", "refund.manage"],
   event_manager: OPERATIONS,
   checkin_staff: ["checkin.manage"],
   finance_manager: ["booking.view", "analytics.view", "payout.view", "report.export"],

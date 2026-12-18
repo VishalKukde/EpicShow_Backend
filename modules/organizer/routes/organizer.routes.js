@@ -4,6 +4,7 @@ import rateLimit from "../../../middleware/rateLimit.middleware.js";
 import { can, organizerContext } from "../services/access.js";
 import * as c from "../controllers/organizer.controller.js";
 import * as sc from "../controllers/scanner.controller.js";
+import * as cp from "../controllers/coupon.controller.js";
 
 const router = express.Router();
 const MINUTE = 60 * 1000;
@@ -29,7 +30,11 @@ router.put("/organization", can("org.update", { write: true, allowPending: true 
 
 router.get("/overview", can("analytics.view"), c.overview);
 router.get("/analytics", can("analytics.view"), c.analytics);
+router.get("/coupons", can("coupon.manage"), cp.listCoupons);
+router.post("/coupons", can("coupon.manage", { write: true }), cp.createCoupon);
+router.patch("/coupons/:id", can("coupon.manage", { write: true }), cp.updateCoupon);
 router.get("/earnings", can("payout.view"), c.earnings);
+router.get("/payouts/:id/invoice", can("payout.view"), c.payoutInvoice);
 
 router.get("/movies", can("listing.create"), c.searchMovies);
 router.get("/listings", can("booking.view"), c.listListings);
@@ -42,6 +47,7 @@ router.post("/listings/:id/action", can("listing.submit", { write: true, allowPe
 router.get("/inventory", can("ticket.manage"), c.inventory);
 
 router.get("/bookings", can("booking.view"), c.listBookings);
+router.post("/bookings/:id/refund", can("refund.manage", { write: true }), exportLimiter, c.refundOneBooking);
 router.get("/bookings/export", can("report.export"), exportLimiter, c.exportBookings);
 
 router.post("/checkin", can("checkin.manage", { write: true }), scanLimiter, c.checkIn);
