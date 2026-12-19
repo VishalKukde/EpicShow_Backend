@@ -1,4 +1,5 @@
 
+import mongoose from "mongoose";
 import Payment from "../../movies/models/Payment.js";
 import Booking from "../../movies/models/Booking.js";
 import SportBooking from "../../sports/models/Booking.js";
@@ -18,6 +19,13 @@ export const getRefundTransactions = async (req, res) => {
     const skip = (page - 1) * limit;
     const userId = String(req.user.id);
 
+    // GET /refunds/:id returns one refund, still scoped to this user's own
+    // bookings below, so another user's id simply finds nothing.
+    const singleId = req.params?.id;
+    if (singleId !== undefined && !mongoose.Types.ObjectId.isValid(singleId)) {
+      return res.status(400).json({ message: "Invalid refund id" });
+    }
+
     // Narrow to this user's refunds before any join, not after joining every
     // payment in the collection.
     const bookingIds = (await Promise.all([
@@ -31,6 +39,7 @@ export const getRefundTransactions = async (req, res) => {
           $match: {
             bookingId: { $in: bookingIds },
             status: { $in: ["refunded", "refund_initiated"] },
+            ...(singleId ? { _id: new mongoose.Types.ObjectId(singleId) } : {}),
           },
         },
         {
@@ -310,6 +319,11 @@ export const getRefundTransactions = async (req, res) => {
           },
         },
       ]);
+
+    if (singleId) {
+      if (!data[0]) return res.status(404).json({ message: "Refund not found" });
+      return res.json({ refund: data[0] });
+    }
 
     const total = meta[0]?.total || 0;
     const summary = stats[0] || {};

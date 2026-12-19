@@ -4,5 +4,6 @@ import { getRefundTransactions } from "../controllers/refund.controller.js";
 
 const router = express.Router();
 router.get("/", authMiddleware, getRefundTransactions);
+router.get("/:id", authMiddleware, getRefundTransactions);
 
 export default router;

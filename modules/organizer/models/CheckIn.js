@@ -11,6 +11,8 @@ const checkInSchema = new Schema(
     scannedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
     scannerStaffId: { type: Schema.Types.ObjectId, ref: "ScannerStaff", default: null },
     scannedByName: { type: String, default: "" },
+    /** True when the scan was taken without a signal and synced later. */
+    offline: { type: Boolean, default: false },
   },
   { timestamps: { createdAt: "scannedAt", updatedAt: false } }
 );

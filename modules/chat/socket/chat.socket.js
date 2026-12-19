@@ -2,6 +2,7 @@ import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import ChatMessage from "../model/ChatMessage.js";
 import User from "../../user/model/User.js";
+import { sendPushToUsers } from "../../push/service/push.service.js";
 
 const USER_ROOM_PREFIX = "user:";
 const ADMIN_ROOM = "admins";
@@ -281,6 +282,7 @@ export const initializeChatSocket = (io) => {
             title: "Support Team",
             message: "You have a message from support team.",
           });
+          sendPushToUsers(serialized.conversationUserId, { title: "Support Team", message: "You have a message from support team.", url: "/profile/chat", tag: "support-chat", type: "support_chat" });
         }
 
         emitChatConversationUpdate({

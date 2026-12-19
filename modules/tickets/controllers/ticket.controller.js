@@ -5,6 +5,9 @@ import Gaming from "../../gaming/models/Gaming.js";
 import Movie from "../../movies/models/Movie.js";
 import { createTicketToken, readTicketToken } from "../service/ticket-token.service.js";
 import { findOwnTicket, findTicket } from "../service/ticket-status.service.js";
+import Booking from "../../movies/models/Booking.js";
+import SportBooking from "../../sports/models/Booking.js";
+import { loadBookingView } from "../../alerts/services/booking-view.service.js";
 
 const verifyUrl = (req, token) =>
   `${req.protocol}://${req.get("host")}/tickets/verify/${token}`;
@@ -106,5 +109,49 @@ export const verifyTicket = async (req, res) => {
   } catch (error) {
     console.error("Ticket verification error:", error);
     return res.status(500).json({ message: "Failed to verify the ticket" });
+  }
+};
+
+// GET /tickets/upcoming - the signed-in user's tickets that are still good for entry, with their QR codes, so
+// the app can keep a copy on the phone for use without a signal. Owner only.
+export const getUpcomingTickets = async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  try {
+    const userId = String(req.user._id);
+    const [shows, sports] = await Promise.all([
+      Booking.find({ userId, status: "paid" }).sort({ createdAt: -1 }).limit(30).select("_id showType").lean(),
+      SportBooking.find({ userId, status: "paid" }).sort({ createdAt: -1 }).limit(15).select("_id").lean(),
+    ]);
+    const candidates = [
+      ...shows.map((b) => ({ id: b._id, kind: "b", category: ["event", "gaming"].includes(b.showType) ? b.showType : "movie" })),
+      ...sports.map((b) => ({ id: b._id, kind: "s", category: "sport" })),
+    ];
+
+    const tickets = [];
+    for (const c of candidates) {
+      const ticket = await findTicket(c.kind, c.id);
+      if (!ticket?.valid) continue;
+      const info = await loadBookingView(c.id, c.category);
+      if (!info) continue;
+      const qr = await QRCode.toDataURL(verifyUrl(req, createTicketToken(c.kind, c.id)), { errorCorrectionLevel: "M", margin: 2, width: 360 });
+      tickets.push({
+        bookingId: info.bookingId,
+        category: info.category,
+        title: info.title,
+        venue: info.venue,
+        date: info.date,
+        time: info.time,
+        seats: info.seats,
+        startsAt: info.startsAt ? new Date(info.startsAt).toISOString() : null,
+        qr,
+      });
+      if (tickets.length >= 20) break;
+    }
+
+    tickets.sort((a, b) => String(a.startsAt || "").localeCompare(String(b.startsAt || "")));
+    return res.json({ tickets, savedAt: new Date().toISOString() });
+  } catch (error) {
+    console.error("Upcoming tickets error:", error);
+    return res.status(500).json({ message: "Failed to load your tickets" });
   }
 };

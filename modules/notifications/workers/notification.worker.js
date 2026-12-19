@@ -5,6 +5,7 @@ import Notification from "../model/Notification.js";
 import BroadcastCampaign from "../model/BroadcastCampaign.js";
 import User from "../../user/model/User.js";
 import { emitUserNotification, isUserOnline } from "../../chat/socket/chat.socket.js";
+import { sendPushToUsers } from "../../push/service/push.service.js";
 
 const QUEUE_NAME = "broadcast-notifications";
 const BATCH_SIZE = 250;
@@ -138,6 +139,9 @@ export const processBroadcastJob = async (job) => {
         storedOffline++;
       }
     }
+
+    // Phone push for everyone in the batch who turned it on (online or not).
+    await sendPushToUsers(userBatch.map((u) => u._id), { title, message, url: deepLink, tag: dedupeKey, type: "broadcast" });
 
     const progress = Math.min(Math.round(((i + userBatch.length) / totalUsers) * 100), 100);
     await job.updateProgress(progress);

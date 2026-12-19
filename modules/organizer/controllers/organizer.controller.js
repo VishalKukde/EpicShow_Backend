@@ -7,6 +7,9 @@ import { getSales, tierKey, toEventView } from "../../event/services/event.servi
 import { saveEventChanges, slugFor, text } from "../../event/controllers/admin-event.controller.js";
 import { readTicketToken } from "../../tickets/service/ticket-token.service.js";
 import { findTicket } from "../../tickets/service/ticket-status.service.js";
+import { createTicketToken } from "../../tickets/service/ticket-token.service.js";
+import Payment from "../../movies/models/Payment.js";
+import crypto from "node:crypto";
 import Organization from "../models/Organization.js";
 import OrganizationMember, { ORG_ROLES } from "../models/OrganizationMember.js";
 import CheckIn from "../models/CheckIn.js";
@@ -501,16 +504,25 @@ export const exportBookings = handle(async (req, res) => {
 // ---------- check-in ----------
 
 /** POST /organizer/checkin { token }: checked against the stored booking, never the QR alone. */
-export const checkIn = handle(async (req, res) => {
-  const raw = String(req.body.token || "");
+/** A phone scan that was queued offline carries its own time; never trust one from the future or the distant past. */
+const scanTime = (value) => {
+  if (!value) return null;
+  const at = new Date(value);
+  const now = Date.now();
+  if (Number.isNaN(at.getTime()) || at.getTime() > now + 60 * 1000 || at.getTime() < now - 3 * 24 * 60 * 60 * 1000) return null;
+  return at;
+};
+
+/** The whole admission check. Returns { status, body } so one scan or a queue of them can share it. */
+const admit = async (req, raw, at = null) => {
   // The QR holds a verify URL; accept either the URL or the bare token.
-  const token = raw.split("/").pop().split("?")[0];
+  const token = String(raw || "").split("/").pop().split("?")[0];
   const parsed = readTicketToken(token);
-  if (!parsed || parsed.kind !== "b") return res.status(400).json({ result: "invalid", reason: "Not a genuine EpicShow event ticket" });
+  if (!parsed || parsed.kind !== "b") return { status: 400, body: { result: "invalid", reason: "Not a genuine EpicShow event ticket" } };
 
   const ticket = await findTicket("b", parsed.bookingId);
   const booking = ticket?.booking;
-  if (!booking || booking.showType !== "event") return res.status(404).json({ result: "invalid", reason: "Ticket not found" });
+  if (!booking || booking.showType !== "event") return { status: 404, body: { result: "invalid", reason: "Ticket not found" } };
 
   // The listing must belong to this organization and, for staff, be one assigned to them.
   // The listing check and the attendee lookup do not depend on each other, so run them together.
@@ -518,8 +530,8 @@ export const checkIn = handle(async (req, res) => {
     Event.findOne({ $and: [listingScope(req), { _id: booking.itemId }] }).select("title").lean(),
     idOf(booking.userId) ? User.findById(booking.userId).select("name email").lean() : null,
   ]);
-  if (!event) return res.status(403).json({ result: "wrong_event", reason: "This ticket is not for one of your assigned listings" });
-  if (!ticket.valid) return res.status(409).json({ result: "invalid", reason: ticket.reason, listing: event.title });
+  if (!event) return { status: 403, body: { result: "wrong_event", reason: "This ticket is not for one of your assigned listings" } };
+  if (!ticket.valid) return { status: 409, body: { result: "invalid", reason: ticket.reason, listing: event.title } };
 
   const tickets = Math.max(booking.seatIds?.length || 0, 1);
   const who = { attendee: { name: holder?.name || "Guest", email: maskEmail(holder?.email) }, categories: (booking.tickets || []).map((t) => ({ name: t.name, quantity: t.quantity })) };
@@ -533,14 +545,68 @@ export const checkIn = handle(async (req, res) => {
       scannedBy: req.scanner ? null : req.user._id,
       scannerStaffId: req.scanner ? req.scanner._id : null,
       scannedByName: req.user.name || "",
+      ...(at && { scannedAt: at, offline: true }),
     });
   } catch (error) {
     if (error?.code !== 11000) throw error;
     const first = await CheckIn.findOne({ bookingId: booking._id }).lean();
-    return res.status(409).json({ result: "duplicate", reason: "Already checked in", at: first?.scannedAt, by: first?.scannedByName, listing: event.title, ...who });
+    return { status: 409, body: { result: "duplicate", reason: "Already checked in", at: first?.scannedAt, by: first?.scannedByName, listing: event.title, ...who } };
   }
 
-  res.json({ result: "ok", listing: event.title, ...who, tickets, seats: booking.seatIds, date: booking.date, slot: booking.slot });
+  return { status: 200, body: { result: "ok", listing: event.title, ...who, tickets, seats: booking.seatIds, date: booking.date, slot: booking.slot } };
+};
+
+export const checkIn = handle(async (req, res) => {
+  const { status, body } = await admit(req, req.body.token);
+  res.status(status).json(body);
+});
+
+/**
+ * POST /scanner/checkin/batch  { scans: [{ id, token, at }] }
+ * Scans a phone queued while it had no signal. They are checked one by one in the order they were taken, and
+ * each answer carries the client's id so a retried upload can never be mistaken for a new scan.
+ */
+export const checkInBatch = handle(async (req, res) => {
+  const scans = (Array.isArray(req.body.scans) ? req.body.scans : []).slice(0, 200);
+  const results = [];
+  for (const scan of scans) {
+    const { status, body } = await admit(req, scan?.token, scanTime(scan?.at));
+    results.push({ id: String(scan?.id ?? ""), httpStatus: status, ...body });
+  }
+  res.json({ results });
+});
+
+/**
+ * GET /scanner/offline-pack
+ * What a phone needs to verify tickets for its assigned events with no signal: a fingerprint of every paid
+ * ticket (not the ticket itself, so it cannot be used to forge one), the holder's name and the categories.
+ */
+export const offlinePack = handle(async (req, res) => {
+  const listings = await Event.find(listingScope(req)).select("title").lean();
+  const ids = listings.map((l) => String(l._id));
+  const bookings = ids.length
+    ? await Booking.find({ showType: "event", status: "paid", itemId: { $in: ids } }).select("_id itemId userId seatIds tickets").limit(20000).lean()
+    : [];
+  const bookingIds = bookings.map((b) => b._id);
+  const [paid, done, users] = await Promise.all([
+    Payment.find({ bookingId: { $in: bookingIds }, status: "success" }).select("bookingId").lean(),
+    CheckIn.find({ bookingId: { $in: bookingIds } }).select("bookingId").lean(),
+    User.find({ _id: { $in: [...new Set(bookings.map((b) => String(b.userId)).filter(Boolean))] } }).select("name").lean(),
+  ]);
+  const paidSet = new Set(paid.map((p) => String(p.bookingId)));
+  const doneSet = new Set(done.map((d) => String(d.bookingId)));
+  const names = new Map(users.map((u) => [String(u._id), u.name]));
+  const tickets = bookings
+    .filter((b) => paidSet.has(String(b._id)))
+    .map((b) => ({
+      h: crypto.createHash("sha256").update(createTicketToken("b", b._id)).digest("hex").slice(0, 16),
+      l: String(b.itemId),
+      n: names.get(String(b.userId)) || "Guest",
+      c: (b.tickets || []).map((t) => `${t.name} x${t.quantity}`).join(", "),
+      t: Math.max(b.seatIds?.length || 0, 1),
+      ci: doneSet.has(String(b._id)),
+    }));
+  res.json({ generatedAt: new Date().toISOString(), listings: listings.map((l) => ({ id: String(l._id), title: l.title })), tickets });
 });
 
 export const checkInStats = handle(async (req, res) => {

@@ -8,6 +8,7 @@ import {
   sendAlertEmail,
 } from "./services/message.service.js";
 import { notifySeatFreed } from "./services/show-alert.service.js";
+import { sendPushToUsers } from "../push/service/push.service.js";
 
 const findRecipient = (userId) => User.findById(userId).select("name email").lean();
 
@@ -27,6 +28,8 @@ const sendConfirmationEmail = async ({ userId, bookingId, category }) => {
     linkLabel: "View ticket",
     path: view.ticketPath,
   });
+
+  sendPushToUsers(userId, { title: "Booking confirmed", message: view.title, url: view.ticketPath, tag: `booking-${bookingId}`, type: "booking" });
 };
 
 const sendCancellationEmail = async ({ userId, bookingId, category }) => {
@@ -48,6 +51,8 @@ const sendCancellationEmail = async ({ userId, bookingId, category }) => {
     linkLabel: "View booking",
     path: view.ticketPath,
   });
+
+  sendPushToUsers(userId, { title: "Booking cancelled", message: view.title, url: view.ticketPath, tag: `cancel-${bookingId}`, type: "booking" });
 };
 
 // bookingId is null for refunds that are not tied to a booking (Pro subscription).
@@ -72,6 +77,8 @@ const sendRefundEmail = async ({ userId, amount, bookingId }) => {
     linkLabel: hasTicket ? "View ticket" : "Open wallet",
     path: hasTicket ? view.ticketPath : "/profile/wallet",
   });
+
+  sendPushToUsers(userId, { title: "Refund credited", message: `${formatAmount(amount)} was added to your wallet.`, url: "/profile/wallet", tag: `refund-${bookingId || Date.now()}`, type: "wallet_refund" });
 };
 
 let registered = false;

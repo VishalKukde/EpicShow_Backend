@@ -1,6 +1,7 @@
 // Email layout and in-app notification shared by every alert.
 import Notification from "../../notifications/model/Notification.js";
 import { emitUserNotification } from "../../chat/socket/chat.socket.js";
+import { sendPushToUsers } from "../../push/service/push.service.js";
 import { escapeHtml, sendEmail } from "../../../utils/email.js";
 import { formatShowDate } from "./booking-view.service.js";
 
@@ -76,4 +77,6 @@ export const notifyUser = async ({ userId, type, title, message, dedupeKey, path
     readAt: null,
     createdAt: notification.createdAt,
   });
+
+  sendPushToUsers(userId, { title, message, url: path || "/profile/notifications", tag: dedupeKey, type });
 };
