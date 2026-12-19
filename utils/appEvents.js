@@ -2,7 +2,7 @@ import { EventEmitter } from "events";
 
 /**
  * In-process signals so features can react to bookings without editing payment code.
- *   "booking:confirmed" { userId, bookingId, category }  category: movie|event|sport|gaming|train
+ *   "booking:confirmed" { userId, bookingId, category }  category: movie|event|sport|gaming
  *   "booking:cancelled" { userId, bookingId, category }
  *   "wallet:refunded"   { userId, amount, bookingId }
  * Emit only AFTER the database transaction has committed.

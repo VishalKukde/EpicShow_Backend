@@ -1175,7 +1175,7 @@ export const getPaymentTransactions = async (req, res) => {
     };
     const [bookingIdLists, subscriptionIds] = await Promise.all([
       Promise.all(
-        ["bookings", "sportbookings", "trainbookings"].map((name) =>
+        ["bookings", "sportbookings"].map((name) =>
           mongoose.connection.collection(name).distinct("_id", ownerMatch)
         )
       ),
@@ -1209,14 +1209,6 @@ export const getPaymentTransactions = async (req, res) => {
       },
       {
         $lookup: {
-          from: "trainbookings",
-          localField: "bookingId",
-          foreignField: "_id",
-          as: "trainBooking",
-        },
-      },
-      {
-        $lookup: {
           from: "subscriptions",
           localField: "subscriptionId",
           foreignField: "_id",
@@ -1227,36 +1219,18 @@ export const getPaymentTransactions = async (req, res) => {
         $addFields: {
           movieBooking: { $arrayElemAt: ["$movieBooking", 0] },
           sportBooking: { $arrayElemAt: ["$sportBooking", 0] },
-          trainBooking: { $arrayElemAt: ["$trainBooking", 0] },
           subscription: { $arrayElemAt: ["$subscription", 0] },
         },
       },
       {
         $addFields: {
-          booking: {
-            $ifNull: [
-              "$movieBooking",
-              { $ifNull: ["$sportBooking", "$trainBooking"] },
-            ],
-          },
+          booking: { $ifNull: ["$movieBooking", "$sportBooking"] },
           bookingType: {
             $cond: [
-              { $eq: ["$bookingType", "train"] },
-              "train",
+              { $ne: ["$movieBooking", null] },
+              "movie",
               {
-                $cond: [
-                  { $ne: ["$movieBooking", null] },
-                  "movie",
-                  {
-                    $cond: [
-                      { $ne: ["$sportBooking", null] },
-                      "sport",
-                      {
-                        $cond: [{ $ne: ["$trainBooking", null] }, "train", "$bookingType"],
-                      },
-                    ],
-                  },
-                ],
+                $cond: [{ $ne: ["$sportBooking", null] }, "sport", "$bookingType"],
               },
             ],
           },
@@ -1289,25 +1263,6 @@ export const getPaymentTransactions = async (req, res) => {
           },
         },
       },
-      {
-        $lookup: {
-          from: "trains",
-          localField: "trainBooking.trainId",
-          foreignField: "_id",
-          as: "train",
-          pipeline: [
-            {
-              $project: {
-                trainName: 1,
-                trainNumber: 1,
-                fromStation: 1,
-                toStation: 1,
-              },
-            },
-          ],
-        },
-      },
-      { $unwind: { path: "$train", preserveNullAndEmptyArrays: true } },
       {
         $lookup: {
           from: "movies",
@@ -1393,37 +1348,9 @@ export const getPaymentTransactions = async (req, res) => {
                       ],
                     },
                     {
-                      $cond: [
-                        { $eq: ["$bookingType", "train"] },
-                        {
-                          $ifNull: [
-                            "$title",
-                            {
-                              $cond: [
-                                { $ifNull: ["$train.trainName", false] },
-                                {
-                                  $concat: [
-                                    "$train.trainName",
-                                    {
-                                      $cond: [
-                                        { $ifNull: ["$train.trainNumber", false] },
-                                        { $concat: [" #", "$train.trainNumber"] },
-                                        "",
-                                      ],
-                                    },
-                                  ],
-                                },
-                                "Train booking",
-                              ],
-                            },
-                          ],
-                        },
-                        {
-                          $ifNull: [
-                            "$movie.name",
-                            { $concat: ["Booking - ", "$booking.cinemaId"] },
-                          ],
-                        },
+                      $ifNull: [
+                        "$movie.name",
+                        { $concat: ["Booking - ", "$booking.cinemaId"] },
                       ],
                     },
                   ],
@@ -1438,48 +1365,19 @@ export const getPaymentTransactions = async (req, res) => {
                   $cond: [
                     { $eq: ["$bookingType", "sport"] },
                     { $ifNull: ["$booking.sportType", "sport"] },
-                    {
-                      $cond: [
-                        { $eq: ["$bookingType", "train"] },
-                        { $ifNull: ["$showType", "train"] },
-                        { $ifNull: ["$booking.showType", { $ifNull: ["$bookingType", "N/A"] }] },
-                      ],
-                    },
+                    { $ifNull: ["$booking.showType", { $ifNull: ["$bookingType", "N/A"] }] },
                   ],
                 },
               ],
             },
-            details: {
-              $cond: [
-                { $eq: ["$bookingType", "train"] },
-                {
-                  $ifNull: [
-                    "$details",
-                    {
-                      $concat: [
-                        { $ifNull: ["$train.fromStation", "From"] },
-                        " to ",
-                        { $ifNull: ["$train.toStation", "To"] },
-                      ],
-                    },
-                  ],
-                },
-                null,
-              ],
-            },
+            details: null,
             booking: {
               _id: "$booking._id",
               showType: {
                 $cond: [
                   { $eq: ["$bookingType", "sport"] },
                   { $ifNull: ["$booking.sportType", "sport"] },
-                  {
-                    $cond: [
-                      { $eq: ["$bookingType", "train"] },
-                      "train",
-                      { $ifNull: ["$booking.showType", { $ifNull: ["$bookingType", "N/A"] }] },
-                    ],
-                  },
+                  { $ifNull: ["$booking.showType", { $ifNull: ["$bookingType", "N/A"] }] },
                 ],
               },
             },

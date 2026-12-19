@@ -6,8 +6,6 @@ import Seat from "../../movies/models/Seat.js";
 import Event from "../../event/models/Event.js";
 import Gaming from "../../gaming/models/Gaming.js";
 import SportBooking from "../../sports/models/Booking.js";
-import TrainBooking from "../../trains/models/TrainBooking.js";
-import "../../trains/models/Train.js";
 import { getShowStartTime } from "../../movies/utils/show.utils.js";
 
 const PROFILE_PATHS = {
@@ -15,7 +13,6 @@ const PROFILE_PATHS = {
   event: "events",
   sport: "sports",
   gaming: "gaming",
-  train: "trains",
 };
 
 export const istDate = (date) => date.toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
@@ -31,10 +28,6 @@ export const formatShowDate = (value) => {
     year: "numeric",
   });
 };
-
-/** journeyDate is stored as UTC midnight of the travel day; departureTime is IST. */
-export const trainJourneyDay = (journeyDate) =>
-  journeyDate ? new Date(journeyDate).toISOString().slice(0, 10) : "";
 
 const joinParts = (...parts) => parts.filter(Boolean).join(", ");
 
@@ -97,37 +90,14 @@ const loadSportBooking = async (bookingId) => {
   });
 };
 
-const loadTrainBooking = async (bookingId) => {
-  const booking = await TrainBooking.findById(bookingId)
-    .populate("trainId", "trainName trainNumber fromStation toStation departureTime")
-    .lean();
-  if (!booking) return null;
-
-  const train = booking.trainId || {};
-  return view(booking, "train", {
-    title: train.trainName
-      ? `${train.trainName}${train.trainNumber ? ` #${train.trainNumber}` : ""}`
-      : "Train journey",
-    venue: train.fromStation ? `${train.fromStation} to ${train.toStation}` : "",
-    date: trainJourneyDay(booking.journeyDate),
-    time: train.departureTime,
-    seats: (booking.seats || []).join(", "),
-    amount: booking.totalPrice,
-    pnr: booking.pnr,
-    refundAmount: booking.cancellationDetails?.refundAmount,
-  });
-};
-
 /** `category` may be omitted when only the id is known. */
 export const loadBookingView = async (bookingId, category) => {
   if (!mongoose.isValidObjectId(bookingId)) return null;
   if (category === "sport") return loadSportBooking(bookingId);
-  if (category === "train") return loadTrainBooking(bookingId);
   if (category) return loadShowBooking(bookingId, category);
 
   return (
     (await loadShowBooking(bookingId)) ||
-    (await loadSportBooking(bookingId)) ||
-    (await loadTrainBooking(bookingId))
+    (await loadSportBooking(bookingId))
   );
 };

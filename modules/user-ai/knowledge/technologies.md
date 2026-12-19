@@ -16,7 +16,7 @@ EpicShow is engineered using a robust modern JavaScript and TypeScript ecosystem
 ### Backend Infrastructure & APIs
 - **Runtime**: Node.js (v20+ with native ES Modules `type: module`).
 - **Web Framework**: Express.js 5.
-- **Database & ODM**: MongoDB with Mongoose ODM (structured schemas for users, movies, cinemas, seats, bookings, trains, sports, gaming, and payments).
+- **Database & ODM**: MongoDB with Mongoose ODM (structured schemas for users, movies, cinemas, seats, bookings, sports, gaming, and payments).
 - **In-Memory Cache & Locking**: Redis (ioredis / node-redis) for fast session retrieval, movie cache, and distributed seat locking concurrency.
 - **Real-Time Engine**: Socket.io Server powering two dedicated socket namespaces:
   - `show.socket.js`: Live seat occupancy, real-time seat lock timers, and broadcast releases.

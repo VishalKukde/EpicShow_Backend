@@ -46,10 +46,6 @@ const titleOf = async ({ kind, booking }) => {
     const { label, teamA, teamB } = booking.teams || {};
     return label || [teamA, teamB].filter(Boolean).join(" vs ");
   }
-  if (kind === "t") {
-    const { trainName, trainNumber } = booking.trainId || {};
-    return [trainName, trainNumber && `#${trainNumber}`].filter(Boolean).join(" ");
-  }
 
   const Model = { movie: Movie, event: Event, gaming: Gaming }[booking.showType];
   if (!Model || !mongoose.isValidObjectId(booking.itemId)) return "";
@@ -65,21 +61,6 @@ const staffView = async (ticket) => {
     title: await titleOf(ticket),
     status: booking.status,
   };
-
-  if (kind === "t") {
-    const train = booking.trainId || {};
-    return {
-      ...base,
-      category: "train",
-      pnr: booking.pnr,
-      venue: [train.fromStation, train.toStation].filter(Boolean).join(" to "),
-      date: booking.journeyDate?.toISOString().slice(0, 10),
-      time: train.departureTime,
-      seats: booking.seats,
-      seatStatus: booking.seatStatus,
-      waitlistNumbers: booking.waitlistNumbers,
-    };
-  }
 
   if (kind === "s") {
     return {

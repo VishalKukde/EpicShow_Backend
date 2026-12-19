@@ -11,9 +11,8 @@ EpicShow was envisioned, designed, and developed by **Vishal Kukde**.
 
 ## Other Projects & Engineering Work
 Vishal Kukde has engineered multiple production-grade web systems and platforms:
-- **EpicShow Platform**: Unified omnichannel ticketing and entertainment ecosystem featuring real-time seat lock countdowns, Razorpay integration, digital wallet ledger, live train PNR travel booking, and Google Gemini RAG assistant.
+- **EpicShow Platform**: Unified omnichannel ticketing and entertainment ecosystem featuring real-time seat lock countdowns, Razorpay integration, digital wallet ledger, and Google Gemini RAG assistant.
 - **Omnichannel Ticketing Engine**: High-concurrency reservation architecture for cinema screenings, sports tournaments, and live event passes with dynamic interactive seat maps.
-- **Rail & Travel Engine**: Integrated railway travel module supporting train route discovery, live PNR tracking, passenger coach allocations, and automated refund calculations.
 - **Financial Ledger & Digital Wallet System**: Multi-currency virtual wallet infrastructure supporting instant top-ups, automated ticket cancellation refunds, promo voucher validation, and downloadable transaction statements.
 - **Admin Command Intelligence**: Real-time analytics command center monitoring venue ticket sales, booking status KPIs, revenue distributions, and user lifecycle analytics.
 

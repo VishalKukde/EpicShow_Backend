@@ -4,7 +4,6 @@ const PAYMENT_METHODS = ["card", "upi", "wallet"];
 const SEAT_PREFERENCES = {
   movieSeat: ["front", "middle", "back"],
   sportSeat: ["field_side", "center_view", "covered_upper"],
-  trainSeat: ["window", "lower_berth", "aisle"],
   flightSeat: ["window", "aisle", "extra_legroom"],
 };
 

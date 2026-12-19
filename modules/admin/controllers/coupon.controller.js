@@ -18,7 +18,6 @@ const mapCategoryToBookingTypes = (category) => {
   if (lower.includes("sport")) return ["sport"];
   if (lower.includes("gaming")) return ["gaming"];
   if (lower.includes("event")) return ["event"];
-  if (lower.includes("train") || lower.includes("transit")) return ["train"];
   return ["movie", "event", "sport", "gaming"];
 };
 

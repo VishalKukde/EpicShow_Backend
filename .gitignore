@@ -37,3 +37,6 @@ build/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local backups of removed data (contain user and payment records)
+scripts/backups/

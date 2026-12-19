@@ -2,7 +2,6 @@ import Movie from "../../movies/models/Movie.js";
 import Sport from "../../sports/models/Sport.js";
 import Gaming from "../../gaming/models/Gaming.js";
 import Event from "../../event/models/Event.js";
-import Train from "../../trains/models/Train.js";
 
 const MIN_QUERY_LENGTH = 2;
 const MAX_QUERY_LENGTH = 60;
@@ -15,7 +14,6 @@ const QUERY_TIMEOUT_MS = 5000;
 // Unapproved events stay private. Records with no status predate the field.
 const PUBLIC_EVENTS = { status: { $nin: ["draft", "pending", "rejected"] } };
 
-const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const readText = (value) => (typeof value === "string" ? value.trim().slice(0, MAX_QUERY_LENGTH) : "");
@@ -141,30 +139,6 @@ const CATEGORIES = [
         shows.map((show) => timedItem(show, today, { imageUrl: show.imageUrl || "" })),
         limit
       );
-    },
-  },
-  {
-    key: "trains",
-    label: "Trains",
-    // Trains run between stations; there is no city field to filter on.
-    filters: ["date"],
-    async search({ regex, date, limit, today }) {
-      const clauses = [{ isActive: true }];
-      if (regex) {
-        clauses.push(anyOf(["trainName", "trainNumber", "fromStation", "toStation", "trainType"], regex));
-      }
-      if (date) {
-        // Trains can only be booked from tomorrow.
-        if (date <= today) return [];
-        clauses.push({ operatingDays: WEEKDAYS[new Date(`${date}T00:00:00Z`).getUTCDay()] });
-      }
-      const trains = await find(Train, clauses, { trainName: 1 }, limit);
-      return trains.map((train) => ({
-        id: String(train._id),
-        title: `${train.trainName} #${train.trainNumber}`,
-        subtitle: `${train.fromStation} to ${train.toStation} · ${train.departureTime}`,
-        imageUrl: train.imageUrl || "",
-      }));
     },
   },
 ];

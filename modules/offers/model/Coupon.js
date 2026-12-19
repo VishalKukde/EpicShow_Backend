@@ -50,7 +50,7 @@ const couponSchema = new mongoose.Schema(
     },
     applicableBookingTypes: {
       type: [String],
-      enum: ["movie", "event", "sport", "gaming", "train"],
+      enum: ["movie", "event", "sport", "gaming"],
       default: ["movie", "event", "sport", "gaming"],
     },
     categoryId: {

@@ -8,7 +8,7 @@ const PaymentOrderSchema = new mongoose.Schema(
     purpose: {
       type: String,
       required: true,
-      enum: ["movie", "event", "sport", "gaming", "train", "wallet", "subscription", "split"],
+      enum: ["movie", "event", "sport", "gaming", "wallet", "subscription", "split"],
     },
     refId: { type: String, default: null },
     amountPaise: { type: Number, required: true },

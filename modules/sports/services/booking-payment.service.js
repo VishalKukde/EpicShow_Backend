@@ -1,4 +1,4 @@
-// Payment completion and cancellation rules shared by sports, events, gaming and trains.
+// Payment completion and cancellation rules shared by sports, events and gaming.
 import mongoose from "mongoose";
 import { razorpay } from "../../../config/razorpay.js";
 import PaymentOrder from "../../../models/PaymentOrder.js";

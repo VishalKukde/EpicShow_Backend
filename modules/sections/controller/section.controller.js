@@ -1,6 +1,9 @@
 import SectionSetting from "../model/SectionSetting.js";
 import ShowAlert from "../../alerts/models/ShowAlert.js";
-import { sendSportsLaunchAlerts } from "../../alerts/services/show-alert.service.js";
+import { sendLaunchAlerts } from "../../alerts/services/show-alert.service.js";
+
+// section key -> ShowAlert category used for "notify me when it goes live"
+const LAUNCH_CATEGORY = { sports: "sport", movies: "movie", gaming: "gaming", events: "event" };
 import {
   SECTION_KEYS,
   SECTION_LABELS,
@@ -39,15 +42,17 @@ export const getAdminSections = async (req, res) => {
       return res.status(403).json({ message: "Access denied. Admin role required." });
     }
 
-    const [sections, waitingForLaunch] = await Promise.all([
+    const [sections, counts] = await Promise.all([
       getSectionList({ fresh: true }),
-      ShowAlert.countDocuments({ type: "launch", category: "sport", notifiedAt: null }),
+      ShowAlert.aggregate([
+        { $match: { type: "launch", notifiedAt: null } },
+        { $group: { _id: "$category", count: { $sum: 1 } } },
+      ]),
     ]);
+    const waiting = Object.fromEntries(counts.map((c) => [c._id, c.count]));
     return res.json({
       success: true,
-      sections: sections.map((section) =>
-        section.key === "sports" ? { ...section, waitingForLaunch } : section
-      ),
+      sections: sections.map((section) => ({ ...section, waitingForLaunch: waiting[LAUNCH_CATEGORY[section.key]] || 0 })),
     });
   } catch (error) {
     console.error("getAdminSections error:", error);
@@ -99,8 +104,8 @@ export const updateSection = async (req, res) => {
     invalidateSectionCache();
 
     // Going live: tell everyone who asked to be notified. Sent in the background.
-    if (key === "sports" && before?.live === false && doc.live !== false) {
-      sendSportsLaunchAlerts().catch((error) => console.error("Launch alerts failed:", error));
+    if (before?.live === false && doc.live !== false) {
+      sendLaunchAlerts(LAUNCH_CATEGORY[key]).catch((error) => console.error("Launch alerts failed:", error));
     }
 
     return res.json({

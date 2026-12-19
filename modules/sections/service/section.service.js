@@ -1,12 +1,11 @@
 import SectionSetting from "../model/SectionSetting.js";
 
 /** Sections an admin can switch off. */
-export const SECTION_KEYS = ["movies", "sports", "trains", "gaming", "events"];
+export const SECTION_KEYS = ["movies", "sports", "gaming", "events"];
 
 export const SECTION_LABELS = {
   movies: "Movies",
   sports: "Sports",
-  trains: "Trains",
   gaming: "Gaming",
   events: "Events",
 };
@@ -14,7 +13,9 @@ export const SECTION_LABELS = {
 /** Hero designs an admin can pick per section. The first entry is the default. */
 export const HERO_STYLES = {
   sports: ["stadium", "classic", "floodlights", "scoreboard"],
-  movies: ["classic", "spotlight", "marquee", "filmstrip"],
+  movies: ["beams", "classic", "spotlight", "marquee"],
+  events: ["beams", "classic", "spotlight", "marquee"],
+  gaming: ["beams", "classic", "spotlight", "marquee"],
 };
 
 export const defaultHeroStyle = (key) => HERO_STYLES[key]?.[0] ?? "";
@@ -28,7 +29,11 @@ export const DEFAULT_DISABLED_MESSAGE =
 export const COMING_SOON_MESSAGE = "IPL 2027 fixtures will go live soon.";
 
 /** Sections an admin can hide behind a "coming soon" page. */
-export const HIDEABLE_SECTIONS = ["sports"];
+export const HIDEABLE_SECTIONS = ["movies", "sports", "gaming", "events"];
+
+/** What customers are told when a hidden section is opened (e.g. from an old booking link). */
+export const comingSoonMessage = (key) =>
+  key === "sports" ? COMING_SOON_MESSAGE : `${SECTION_LABELS[key] || "This section"} is coming soon.`;
 
 // Small cache so the booking guards don't hit MongoDB on every request.
 const CACHE_TTL_MS = 10_000;

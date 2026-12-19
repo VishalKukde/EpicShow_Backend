@@ -98,20 +98,48 @@ export const notifySeatFreed = async ({ userId, bookingId, category }) => {
   });
 };
 
-/** Sports was switched on: tell everyone who asked to be told. */
-export const sendSportsLaunchAlerts = async () => {
-  const pending = await ShowAlert.find({ type: "launch", category: "sport", notifiedAt: null }).lean();
-  if (!pending.length) return;
-
-  await deliverAll(pending, {
-    type: "launch_alert",
+const LAUNCH_COPY = {
+  sport: {
     title: "IPL 2027 fixtures are live",
     message: "Matches are now open for booking. Pick your match and choose your seats.",
     rows: [["Tournament", "IPL 2027"]],
     path: "/sports",
     linkLabel: "See fixtures",
-  });
+  },
+  movie: {
+    title: "Movies are now live",
+    message: "Movie booking is open. Pick a film and choose your seats.",
+    rows: [["Section", "Movies"]],
+    path: "/movies",
+    linkLabel: "Browse movies",
+  },
+  gaming: {
+    title: "Gaming is now live",
+    message: "Gaming events are open for booking. Pick an event and grab your spot.",
+    rows: [["Section", "Gaming"]],
+    path: "/gaming",
+    linkLabel: "Browse gaming",
+  },
+  event: {
+    title: "Events are now live",
+    message: "Events are open for booking. Pick an event and get your tickets.",
+    rows: [["Section", "Events"]],
+    path: "/events",
+    linkLabel: "Browse events",
+  },
 };
+
+/** A section was switched on: tell everyone who asked to be told. */
+export const sendLaunchAlerts = async (category) => {
+  const copy = LAUNCH_COPY[category];
+  if (!copy) return;
+  const pending = await ShowAlert.find({ type: "launch", category, notifiedAt: null }).lean();
+  if (!pending.length) return;
+
+  await deliverAll(pending, { type: "launch_alert", ...copy });
+};
+
+export const sendSportsLaunchAlerts = () => sendLaunchAlerts("sport");
 
 export const sendReleaseAlerts = async (now = new Date()) => {
   const pending = await ShowAlert.find({ type: "release", notifiedAt: null }).lean();

@@ -11,7 +11,6 @@ export const formatAmount = (amount) => `₹${Number(amount || 0).toFixed(2)}`;
 
 export const bookingRows = (view, amountLabel = "Amount paid") => [
   ["Title", view.title],
-  ["PNR", view.pnr],
   ["Venue", view.venue],
   ["Date", formatShowDate(view.date)],
   ["Time", view.time],

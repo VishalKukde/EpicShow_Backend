@@ -1,7 +1,6 @@
 import User from "../../user/model/User.js";
 import Booking from "../../movies/models/Booking.js";
 import SportBooking from "../../sports/models/Booking.js";
-import TrainBooking from "../../trains/models/TrainBooking.js";
 
 /**
  * Customer segments.
@@ -61,18 +60,17 @@ export const getCustomerSegments = async (req, res) => {
   try {
     const requested = SEGMENTS.includes(req.query.segment) ? req.query.segment : "active";
 
-    const [movieSpend, sportSpend, trainSpend, users] = await Promise.all([
+    const [movieSpend, sportSpend, users] = await Promise.all([
       Booking.aggregate(spendPipeline),
       SportBooking.aggregate(spendPipeline),
-      TrainBooking.aggregate(spendPipeline),
       User.find({ role: { $ne: "admin" } })
         .select("_id name email phone membership createdAt")
         .lean(),
     ]);
 
-    // Fold the three collections into one per-user total.
+    // Fold the two collections into one per-user total.
     const totals = new Map();
-    for (const row of [...movieSpend, ...sportSpend, ...trainSpend]) {
+    for (const row of [...movieSpend, ...sportSpend]) {
       if (!row._id) continue;
       const current = totals.get(row._id) || { bookings: 0, spend: 0, lastBookingAt: null };
       current.bookings += row.bookings || 0;

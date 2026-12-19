@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 
-/** One document per bookable section (movies, sports, trains, gaming). */
+/** One document per bookable section (movies, sports, gaming, events). */
 const sectionSettingSchema = new mongoose.Schema(
   {
     key: {

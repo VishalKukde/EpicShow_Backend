@@ -59,7 +59,7 @@ const userSchema = new mongoose.Schema(
     preferences: {
       darkMode: { type: Boolean, default: false },
       notifications: { type: Boolean, default: false },
-      // Show and train reminders, about 3 hours before start.
+      // Show reminders, about 3 hours before start.
       bookingReminders: { type: Boolean, default: true },
       seat: {
         movieSeat: {
@@ -71,11 +71,6 @@ const userSchema = new mongoose.Schema(
           type: String,
           enum: ["field_side", "center_view", "covered_upper"],
           default: "center_view",
-        },
-        trainSeat: {
-          type: String,
-          enum: ["window", "lower_berth", "aisle"],
-          default: "window",
         },
         flightSeat: {
           type: String,

@@ -2,65 +2,6 @@
 import Payment from "../../movies/models/Payment.js";
 import Booking from "../../movies/models/Booking.js";
 import SportBooking from "../../sports/models/Booking.js";
-import TrainBooking from "../../trains/models/TrainBooking.js";
-
-async function syncUserCancelledTrainRefundPayments(userId) {
-  const cancelledTrainBookings = await TrainBooking.find({
-    userId,
-    status: "cancelled",
-    "payment.transactionId": { $nin: [null, ""] },
-    "payment.status": "success",
-  })
-    .populate("trainId", "trainName trainNumber fromStation toStation")
-    .limit(100);
-
-  const refundedIds = await Payment.find({
-    bookingId: { $in: cancelledTrainBookings.map((booking) => booking._id) },
-    status: "refunded",
-  }).distinct("bookingId");
-  const refunded = new Set(refundedIds.map(String));
-
-  await Promise.all(cancelledTrainBookings.map(async (booking) => {
-    if (refunded.has(String(booking._id))) return;
-
-    const train = booking.trainId || {};
-    const title = train?.trainName
-      ? `${train.trainName}${train.trainNumber ? ` #${train.trainNumber}` : ""}`
-      : "Train booking";
-    const details = train?.fromStation && train?.toStation
-      ? `${train.fromStation} to ${train.toStation}`
-      : "Train journey";
-
-    // The status filter stops a refund that completed a moment ago from being
-    // reopened; the upsert then hits the unique paymentId and is ignored.
-    await Payment.findOneAndUpdate(
-      {
-        bookingId: booking._id,
-        paymentId: booking.payment.transactionId,
-        status: { $ne: "refunded" },
-      },
-      {
-        $set: {
-          bookingType: "train",
-          showType: "train",
-          title,
-          details,
-          bookingId: booking._id,
-          orderId: booking.payment.orderId || booking.razorpayOrderId || `train_order_${booking._id}`,
-          paymentId: booking.payment.transactionId,
-          signature: booking.payment.signature || "train",
-          method: booking.payment.method || "upi",
-          amount: booking.payment.amount || booking.totalPrice,
-          currency: booking.payment.currency || "INR",
-          status: "refund_initiated",
-        },
-      },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    ).catch((error) => {
-      if (error.code !== 11000) throw error;
-    });
-  }));
-}
 
 export const getRefundTransactions = async (req, res) => {
   try {
@@ -77,14 +18,11 @@ export const getRefundTransactions = async (req, res) => {
     const skip = (page - 1) * limit;
     const userId = String(req.user.id);
 
-    await syncUserCancelledTrainRefundPayments(req.user.id);
-
     // Narrow to this user's refunds before any join, not after joining every
     // payment in the collection.
     const bookingIds = (await Promise.all([
       Booking.find({ userId }).distinct("_id"),
       SportBooking.find({ userId }).distinct("_id"),
-      TrainBooking.find({ userId: req.user.id }).distinct("_id"),
     ])).flat();
 
     const [{ data = [], meta = [], stats = [], types = [] } = {}] =
@@ -112,41 +50,19 @@ export const getRefundTransactions = async (req, res) => {
           },
         },
         {
-          $lookup: {
-            from: "trainbookings",
-            localField: "bookingId",
-            foreignField: "_id",
-            as: "trainBooking",
-          },
-        },
-        {
           $addFields: {
             movieBooking: { $arrayElemAt: ["$movieBooking", 0] },
             sportBooking: { $arrayElemAt: ["$sportBooking", 0] },
-            trainBooking: { $arrayElemAt: ["$trainBooking", 0] },
           },
         },
         {
           $addFields: {
-            booking: { $ifNull: ["$movieBooking", { $ifNull: ["$sportBooking", "$trainBooking"] }] },
+            booking: { $ifNull: ["$movieBooking", "$sportBooking"] },
             isSportBooking: {
               $cond: [{ $ifNull: ["$sportBooking._id", false] }, true, false],
             },
-            isTrainBooking: {
-              $cond: [{ $ifNull: ["$trainBooking._id", false] }, true, false],
-            },
           },
         },
-        {
-          $lookup: {
-            from: "trains",
-            localField: "trainBooking.trainId",
-            foreignField: "_id",
-            as: "trainDoc",
-            pipeline: [{ $project: { trainName: 1, trainNumber: 1, fromStation: 1, toStation: 1, imageUrl: 1, departureTime: 1 } }],
-          },
-        },
-        { $unwind: { path: "$trainDoc", preserveNullAndEmptyArrays: true } },
         {
           $addFields: {
             itemObjectId: {
@@ -216,32 +132,20 @@ export const getRefundTransactions = async (req, res) => {
           $addFields: {
             bookingType: {
               $cond: [
-                "$isTrainBooking",
-                "train",
-                {
-                  $cond: [
-                    "$isSportBooking",
-                    "sports",
-                    { $ifNull: ["$booking.showType", "movies"] },
-                  ],
-                },
+                "$isSportBooking",
+                "sports",
+                { $ifNull: ["$booking.showType", "movies"] },
               ],
             },
             refundAmount: {
               $ifNull: [
                 "$walletRefund.amount",
-                {
-                  $ifNull: [
-                    // Pending train refunds will be paid at the stored 75% amount.
-                    { $cond: [{ $eq: ["$status", "refund_initiated"] }, "$trainBooking.cancellationDetails.refundAmount", null] },
-                    { $ifNull: ["$amount", { $ifNull: ["$booking.amount", { $ifNull: ["$booking.totalPrice", 0] }] }] },
-                  ],
-                },
+                { $ifNull: ["$amount", { $ifNull: ["$booking.amount", { $ifNull: ["$booking.totalPrice", 0] }] }] },
               ],
             },
             refundDate: { $ifNull: ["$walletRefund.createdAt", "$updatedAt", "$createdAt"] },
-            bookingDate: { $ifNull: ["$booking.date", { $ifNull: ["$booking.schedule.date", "$booking.journeyDate"] }] },
-            bookingSlot: { $ifNull: ["$booking.slot", { $ifNull: ["$booking.schedule.time", "$trainDoc.departureTime"] }] },
+            bookingDate: { $ifNull: ["$booking.date", "$booking.schedule.date"] },
+            bookingSlot: { $ifNull: ["$booking.slot", "$booking.schedule.time"] },
             ticketCount: { $size: { $ifNull: ["$booking.seatIds", { $ifNull: ["$booking.seats", []] }] } },
             walletBalanceAfter: "$walletRefund.balanceAfter",
           },
@@ -251,26 +155,6 @@ export const getRefundTransactions = async (req, res) => {
             bookingTitle: {
               $switch: {
                 branches: [
-                  {
-                    case: "$isTrainBooking",
-                    then: {
-                      $ifNull: [
-                        "$title",
-                        {
-                          $concat: [
-                            { $ifNull: ["$trainDoc.trainName", "Train booking"] },
-                            {
-                              $cond: [
-                                "$trainDoc.trainNumber",
-                                { $concat: [" #", "$trainDoc.trainNumber"] },
-                                "",
-                              ],
-                            },
-                          ],
-                        },
-                      ],
-                    },
-                  },
                   {
                     case: "$isSportBooking",
                     then: {
@@ -301,21 +185,6 @@ export const getRefundTransactions = async (req, res) => {
             bookingVenue: {
               $switch: {
                 branches: [
-                  {
-                    case: "$isTrainBooking",
-                    then: {
-                      $ifNull: [
-                        "$details",
-                        {
-                          $concat: [
-                            { $ifNull: ["$trainDoc.fromStation", "From"] },
-                            " to ",
-                            { $ifNull: ["$trainDoc.toStation", "To"] },
-                          ],
-                        },
-                      ],
-                    },
-                  },
                   {
                     case: "$isSportBooking",
                     then: {
@@ -368,7 +237,6 @@ export const getRefundTransactions = async (req, res) => {
             posterUrl: {
               $switch: {
                 branches: [
-                  { case: { $eq: ["$bookingType", "train"] }, then: "$trainDoc.imageUrl" },
                   { case: { $eq: ["$bookingType", "event"] }, then: "$eventDoc.bannerImage" },
                   { case: { $eq: ["$bookingType", "gaming"] }, then: "$gamingDoc.imageUrl" },
                 ],

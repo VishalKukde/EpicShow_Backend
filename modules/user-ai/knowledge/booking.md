@@ -2,8 +2,8 @@
 
 ## Step-by-Step Booking Workflow
 Booking any entertainment or travel experience on EpicShow follows an intuitive, high-speed flow:
-1. **Explore & Select**: Choose Movies, Sports, Gaming, or Trains from the home navigation or category catalog.
-2. **Select Date, Venue & Showtime**: Pick your target city, venue (cinema hall, sports arena, gaming lounge, or train origin/destination), and desired date and showtime.
+1. **Explore & Select**: Choose Movies, Events, Sports, or Gaming from the home navigation or category catalog.
+2. **Select Date, Venue & Showtime**: Pick your target city, venue (cinema hall, event venue, sports arena, or gaming lounge), and desired date and showtime.
 3. **Interactive Seat Selection**: Select your preferred seats on the interactive live seating map.
 4. **Temporary 8-Minute Seat Lock**: Once selected, the system locks your chosen seats exclusively for your session for 8 minutes to prevent race conditions or double-booking.
 5. **Apply Discounts & Coupons**: Enter promo coupon codes or apply available offers under Profile > Offers.

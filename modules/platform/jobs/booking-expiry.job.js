@@ -1,6 +1,5 @@
 import Booking from "../../movies/models/Booking.js";
 import SportBooking from "../../sports/models/Booking.js";
-import TrainBooking from "../../trains/models/TrainBooking.js";
 import Payment from "../../movies/models/Payment.js";
 import { getPlatformSettings } from "../service/platform.service.js";
 
@@ -29,7 +28,6 @@ const GRACE_SECONDS = 120;
 const COLLECTIONS = [
   { name: "bookings", model: Booking },
   { name: "sportbookings", model: SportBooking },
-  { name: "trainbookings", model: TrainBooking },
 ];
 
 let intervalId = null;

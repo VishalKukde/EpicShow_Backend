@@ -7,8 +7,6 @@ import SportBooking from "../../sports/models/Booking.js";
 import { showStartsAtIST } from "../../sports/services/booking-payment.service.js";
 import Event from "../../event/models/Event.js";
 import Gaming from "../../gaming/models/Gaming.js";
-import TrainBooking from "../../trains/models/TrainBooking.js";
-import Train from "../../trains/models/Train.js";
 import { parseShowDateTime } from "../../../utils/Helper.js";
 
 /**
@@ -24,7 +22,7 @@ export const findSplitBooking = async (bookingId, session = null) => {
   let booking = await Booking.findById(bookingId).session(session).lean();
   let type = booking?.showType || "movie";
   let startsAt = null;
-  let paidStatuses = ["paid", "expired"];
+  const paidStatuses = ["paid", "expired"];
 
   if (booking) {
     startsAt = getShowStartTime(booking.date, booking.slot);
@@ -32,15 +30,6 @@ export const findSplitBooking = async (bookingId, session = null) => {
     type = "sport";
     const { date, time } = booking.schedule || {};
     startsAt = showStartsAtIST(date, time) || parseShowDateTime(date, time);
-  } else if ((booking = await TrainBooking.findById(bookingId).session(session).lean())) {
-    type = "train";
-    paidStatuses = ["confirmed"];
-    const train = await Train.findById(booking.trainId)
-      .select("departureTime")
-      .session(session)
-      .lean();
-    const journeyDate = booking.journeyDate?.toISOString().slice(0, 10);
-    startsAt = showStartsAtIST(journeyDate, train?.departureTime);
   } else {
     return null;
   }
@@ -50,7 +39,7 @@ export const findSplitBooking = async (bookingId, session = null) => {
     .session(session)
     .lean();
   const live = paidStatuses.includes(booking.status) && Boolean(payment);
-  const seats = type === "train" ? booking.seats : booking.seatIds;
+  const seats = booking.seatIds;
 
   return {
     booking,
@@ -74,18 +63,6 @@ export const describeSplitBooking = async ({ booking, type }) => {
     return {
       title: teams?.label || (teams ? `${teams.teamA} vs ${teams.teamB}` : league),
       when: [schedule?.date, schedule?.time].filter(Boolean).join(", "),
-    };
-  }
-
-  if (type === "train") {
-    const train = await Train.findById(booking.trainId)
-      .select("trainName departureTime")
-      .lean();
-    return {
-      title: train?.trainName || "Train journey",
-      when: [booking.journeyDate?.toISOString().slice(0, 10), train?.departureTime]
-        .filter(Boolean)
-        .join(", "),
     };
   }
 

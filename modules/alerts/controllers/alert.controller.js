@@ -6,8 +6,9 @@ import { buildShowId, getShowStartTime, toIdString } from "../../movies/utils/sh
 import ShowAlert from "../models/ShowAlert.js";
 import { isSectionLive } from "../../sections/service/section.service.js";
 
-// "Tell me when Sports goes live" is about the whole section, not one show.
-const LAUNCH_ITEM = "sports";
+// "Tell me when this section goes live" is about the whole section, not one show.
+// alert category -> section key
+const LAUNCH_SECTIONS = { sport: "sports", movie: "movies", gaming: "gaming", event: "events" };
 
 const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
 
@@ -24,12 +25,13 @@ const resolveTarget = (userId, input = {}) => {
   const itemId = toIdString(input.itemId).toLowerCase();
 
   if (type === "launch") {
-    if (category !== "sport" || itemId !== LAUNCH_ITEM) throw fail("Invalid alert details");
+    const section = LAUNCH_SECTIONS[category];
+    if (!section || itemId !== section) throw fail("Invalid alert details");
     return {
-      _id: `${userId}|launch|sport|${LAUNCH_ITEM}`,
+      _id: `${userId}|launch|${category}|${section}`,
       type,
       category,
-      itemId: LAUNCH_ITEM,
+      itemId: section,
       showId: null,
     };
   }
@@ -59,7 +61,7 @@ const resolveTarget = (userId, input = {}) => {
 // Only an existing, upcoming show or release can be subscribed to.
 const assertStillAhead = async ({ type, category, itemId, date, slot }) => {
   if (type === "launch") {
-    if (await isSectionLive("sports")) throw fail("Sports is already live");
+    if (await isSectionLive(LAUNCH_SECTIONS[category])) throw fail("This section is already live");
     return;
   }
 

@@ -1,6 +1,8 @@
 import Booking from "../models/Booking.js";
 import Payment from "../models/Payment.js";
 import Movie from "../models/Movie.js";
+import Event from "../../event/models/Event.js";
+import Gaming from "../../gaming/models/Gaming.js";
 import BookedSeat from "../models/BookedSeat.js";
 import User from "../../user/model/User.js";
 import RewardTransaction from "../../wallet/model/RewardTransaction.js";
@@ -488,17 +490,22 @@ export const getLatestBookings = async (req, res) => {
       .lean();
 
     const modelMap = {
-      movie: Movie
-      // sport: Sport,
-      // gaming: Gaming,
+      movie: Movie,
+      event: Event,
+      gaming: Gaming,
     };
 
     const results = await Promise.all(
       bookings.map(async (booking) => {
         const Model = modelMap[booking.showType];
-        const item = Model
+        let item = Model
           ? await Model.findById(booking.itemId).lean()
           : null;
+
+        // Events and gaming listings are titled "title"; give them the same "name" the movie cards read.
+        if (item && booking.showType !== "movie") {
+          item = { ...item, name: item.title || item.name, venueLabel: [item.venue, item.city].filter(Boolean).join(", ") };
+        }
 
         return { booking, item };
       })

@@ -79,8 +79,7 @@ export const resolveReferral = async (referralCode, newEmail) => {
 
 // Covers a cancellation that was accepted just before the start and commits after it.
 const START_GRACE_MS = 5 * 60 * 1000;
-const PAID_STATUS = { movie: "paid", event: "paid", gaming: "paid", sport: "paid", train: "confirmed" };
-const IST_OFFSET_MINUTES = 330;
+const PAID_STATUS = { movie: "paid", event: "paid", gaming: "paid", sport: "paid" };
 
 /** Only referrals created by this feature. */
 const OWN_REFERRAL = { referredBy: { $exists: true } };
@@ -89,13 +88,6 @@ const OWN_REFERRAL = { referredBy: { $exists: true } };
 const resolveStart = async (view) => {
   if (!view.startsAt) return null;
   let start = view.startsAt.getTime();
-
-  if (view.category === "train") {
-    // Train cancellation reads the departure as server-local time, so on a UTC
-    // host it stays open after the IST departure. Wait until it has closed too.
-    const offset = IST_OFFSET_MINUTES + view.startsAt.getTimezoneOffset();
-    start = Math.max(start, start + offset * 60 * 1000);
-  }
 
   if (view.category === "event" || view.category === "gaming") {
     // The booked date comes from the client; never pay before the listing opens.

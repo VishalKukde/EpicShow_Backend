@@ -2,8 +2,6 @@ import mongoose from "mongoose";
 import Booking from "../../movies/models/Booking.js";
 import Payment from "../../movies/models/Payment.js";
 import SportBooking from "../../sports/models/Booking.js";
-import TrainBooking from "../../trains/models/TrainBooking.js";
-import Train from "../../trains/models/Train.js";
 import Event from "../../event/models/Event.js";
 import Gaming from "../../gaming/models/Gaming.js";
 import User from "../../user/model/User.js";
@@ -82,7 +80,7 @@ const TYPE_CONFIG = {
 const STATUS_OPTIONS = ["pending", "paid", "failed", "cancelled", "expired"];
 const PAYMENT_STATUS_OPTIONS = ["paid", "failed", "refunded", "refund_initiated"];
 const PAYMENT_METHOD_OPTIONS = ["upi", "card", "wallet", "netbanking"];
-const BOOKING_TYPE_OPTIONS = ["movie", "event", "gaming", "sports", "train"];
+const BOOKING_TYPE_OPTIONS = ["movie", "event", "gaming", "sports"];
 const TIME_RANGES = new Set(["today", "7d", "30d", "90d"]);
 /** A payment can only be refunded if money was actually taken and not yet returned. */
 const REFUNDABLE_STATUSES = ["success", "refund_initiated"];
@@ -244,75 +242,6 @@ function sportBasePipeline() {
   ];
 }
 
-function trainBasePipeline() {
-  return [
-    {
-      $lookup: {
-        from: "trains",
-        localField: "trainId",
-        foreignField: "_id",
-        as: "trainDoc",
-        pipeline: [{ $project: { trainName: 1, trainNumber: 1, fromStation: 1, toStation: 1, departureTime: 1, arrivalTime: 1 } }],
-      },
-    },
-    { $unwind: { path: "$trainDoc", preserveNullAndEmptyArrays: true } },
-    {
-      $lookup: {
-        from: "users",
-        localField: "userId",
-        foreignField: "_id",
-        as: "userDoc",
-        pipeline: [{ $project: { name: 1, email: 1 } }],
-      },
-    },
-    { $unwind: { path: "$userDoc", preserveNullAndEmptyArrays: true } },
-    {
-      $addFields: {
-        status: {
-          $cond: [{ $eq: ["$status", "confirmed"] }, "paid", "$status"],
-        },
-        title: {
-          $concat: [
-            { $ifNull: ["$trainDoc.trainName", "Train booking"] },
-            {
-              $cond: [
-                "$trainDoc.trainNumber",
-                { $concat: [" #", "$trainDoc.trainNumber"] },
-                "",
-              ],
-            },
-          ],
-        },
-        userName: { $ifNull: ["$userDoc.name", "$userDoc.email", "Guest User"] },
-        userEmail: { $ifNull: ["$userDoc.email", "No email"] },
-        theater: {
-          $concat: [
-            { $ifNull: ["$trainDoc.fromStation", "From"] },
-            " to ",
-            { $ifNull: ["$trainDoc.toStation", "To"] },
-          ],
-        },
-        ticketCount: { $size: { $ifNull: ["$seats", []] } },
-        saleAmount: {
-          $cond: [
-            { $not: [{ $in: ["$status", ["failed", "cancelled", "expired"]] }] },
-            { $ifNull: ["$totalPrice", { $ifNull: ["$amount", 0] }] },
-            0,
-          ],
-        },
-        bookingTime: "$createdAt",
-        showType: "train",
-        date: "$journeyDate",
-        slot: "$trainDoc.departureTime",
-        seatIds: { $ifNull: ["$seats", []] },
-        amount: "$totalPrice",
-        paymentId: "$payment.transactionId",
-        razorpayOrderId: { $ifNull: ["$payment.orderId", "$razorpayOrderId"] },
-      },
-    },
-  ];
-}
-
 function ordersBasePipeline() {
   return [
     {
@@ -332,35 +261,16 @@ function ordersBasePipeline() {
       },
     },
     {
-      $lookup: {
-        from: "trainbookings",
-        localField: "bookingId",
-        foreignField: "_id",
-        as: "trainBooking",
-      },
-    },
-    {
       $addFields: {
         movieBooking: { $arrayElemAt: ["$movieBooking", 0] },
         sportBooking: { $arrayElemAt: ["$sportBooking", 0] },
-        trainBooking: { $arrayElemAt: ["$trainBooking", 0] },
       },
     },
     {
       $addFields: {
-        booking: { $ifNull: ["$movieBooking", { $ifNull: ["$sportBooking", "$trainBooking"] }] },
+        booking: { $ifNull: ["$movieBooking", "$sportBooking"] },
       },
     },
-    {
-      $lookup: {
-        from: "trains",
-        localField: "trainBooking.trainId",
-        foreignField: "_id",
-        as: "trainDoc",
-        pipeline: [{ $project: { trainName: 1, trainNumber: 1, fromStation: 1, toStation: 1, departureTime: 1 } }],
-      },
-    },
-    { $unwind: { path: "$trainDoc", preserveNullAndEmptyArrays: true } },
     {
       $addFields: {
         movieItemIdObj: {
@@ -440,65 +350,20 @@ function ordersBasePipeline() {
         },
         userName: { $ifNull: ["$userDoc.name", "Guest User"] },
         userEmail: { $ifNull: ["$userDoc.email", "No email"] },
-        bookingStatus: {
-          $cond: [
-            { $and: [{ $ifNull: ["$trainBooking._id", false] }, { $eq: ["$booking.status", "confirmed"] }] },
-            "paid",
-            { $ifNull: ["$booking.status", "unknown"] },
-          ],
-        },
+        bookingStatus: { $ifNull: ["$booking.status", "unknown"] },
         ticketCount: { $size: { $ifNull: ["$booking.seatIds", { $ifNull: ["$booking.seats", []] }] } },
-        // A cancelled train is refunded at the stored (75%) amount, so show that.
-        totalAmount: {
-          $cond: [
-            {
-              $and: [
-                { $eq: ["$trainBooking.status", "cancelled"] },
-                { $ne: ["$status", "failed"] },
-                { $gt: ["$trainBooking.cancellationDetails.refundAmount", null] },
-              ],
-            },
-            "$trainBooking.cancellationDetails.refundAmount",
-            { $ifNull: ["$amount", { $ifNull: ["$booking.amount", { $ifNull: ["$booking.totalPrice", 0] }] }] },
-          ],
-        },
+        totalAmount: { $ifNull: ["$amount", { $ifNull: ["$booking.amount", { $ifNull: ["$booking.totalPrice", 0] }] }] },
         paymentMethod: { $ifNull: ["$method", "wallet"] },
         createdDate: "$createdAt",
         settledDate: "$updatedAt",
         bookingType: {
-          $cond: [
-            { $ifNull: ["$trainBooking._id", false] },
-            "train",
-            {
               $cond: [
                 { $ifNull: ["$sportBooking._id", false] },
                 "sports",
                 { $ifNull: ["$booking.showType", "movies"] },
               ],
             },
-          ],
-        },
         bookingTitle: {
-          $cond: [
-            { $ifNull: ["$trainBooking._id", false] },
-            {
-              $ifNull: [
-                "$title",
-                {
-                  $concat: [
-                    { $ifNull: ["$trainDoc.trainName", "Train booking"] },
-                    {
-                      $cond: [
-                        "$trainDoc.trainNumber",
-                        { $concat: [" #", "$trainDoc.trainNumber"] },
-                        "",
-                      ],
-                    },
-                  ],
-                },
-              ],
-            },
-            {
               $cond: [
                 { $ifNull: ["$sportBooking._id", false] },
                 {
@@ -531,24 +396,7 @@ function ordersBasePipeline() {
                 },
               ],
             },
-          ],
-        },
         bookingVenue: {
-          $cond: [
-            { $ifNull: ["$trainBooking._id", false] },
-            {
-              $ifNull: [
-                "$details",
-                {
-                  $concat: [
-                    { $ifNull: ["$trainDoc.fromStation", "From"] },
-                    " to ",
-                    { $ifNull: ["$trainDoc.toStation", "To"] },
-                  ],
-                },
-              ],
-            },
-            {
               $cond: [
                 { $ifNull: ["$sportBooking._id", false] },
                 {
@@ -566,10 +414,8 @@ function ordersBasePipeline() {
                 { $ifNull: ["$booking.cinemaId", "Venue TBD"] },
               ],
             },
-          ],
-        },
-        bookingDate: { $ifNull: ["$booking.date", { $ifNull: ["$booking.schedule.date", "$booking.journeyDate"] }] },
-        bookingSlot: { $ifNull: ["$booking.slot", { $ifNull: ["$booking.schedule.time", "$trainDoc.departureTime"] }] },
+        bookingDate: { $ifNull: ["$booking.date", "$booking.schedule.date"] },
+        bookingSlot: { $ifNull: ["$booking.slot", "$booking.schedule.time"] },
         seatIds: { $ifNull: ["$booking.seatIds", { $ifNull: ["$booking.seats", []] }] },
         coupon: "$booking.coupon",
         couponDiscount: { $ifNull: ["$booking.couponDiscount", 0] },
@@ -580,63 +426,6 @@ function ordersBasePipeline() {
       },
     },
   ];
-}
-
-async function syncCancelledTrainRefundPayments() {
-  const cancelledTrainBookings = await TrainBooking.find({
-    status: "cancelled",
-    "payment.transactionId": { $nin: [null, ""] },
-    "payment.status": "success",
-  })
-    .populate("trainId", "trainName trainNumber fromStation toStation")
-    .limit(100);
-
-  const refundedIds = await Payment.find({
-    bookingId: { $in: cancelledTrainBookings.map((booking) => booking._id) },
-    status: "refunded",
-  }).distinct("bookingId");
-  const refunded = new Set(refundedIds.map(String));
-
-  await Promise.all(cancelledTrainBookings.map(async (booking) => {
-    if (refunded.has(String(booking._id))) return;
-
-    const train = booking.trainId || {};
-    const title = train?.trainName
-      ? `${train.trainName}${train.trainNumber ? ` #${train.trainNumber}` : ""}`
-      : "Train booking";
-    const details = train?.fromStation && train?.toStation
-      ? `${train.fromStation} to ${train.toStation}`
-      : "Train journey";
-
-    // The status filter stops a refund that completed a moment ago from being
-    // reopened; the upsert then hits the unique paymentId and is ignored.
-    await Payment.findOneAndUpdate(
-      {
-        bookingId: booking._id,
-        paymentId: booking.payment.transactionId,
-        status: { $ne: "refunded" },
-      },
-      {
-        $set: {
-          bookingType: "train",
-          showType: "train",
-          title,
-          details,
-          bookingId: booking._id,
-          orderId: booking.payment.orderId || booking.razorpayOrderId || `train_order_${booking._id}`,
-          paymentId: booking.payment.transactionId,
-          signature: booking.payment.signature || "train",
-          method: booking.payment.method || "upi",
-          amount: booking.payment.amount || booking.totalPrice,
-          currency: booking.payment.currency || "INR",
-          status: "refund_initiated",
-        },
-      },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    ).catch((error) => {
-      if (error.code !== 11000) throw error;
-    });
-  }));
 }
 
 /**
@@ -736,10 +525,8 @@ async function orderOutcomeStats(collection, matchFilter = {}, dateMatch = {}) {
 async function typeStats(type, dateMatch = {}) {
   const pipeline = type === "sports"
     ? sportBasePipeline()
-    : type === "trains"
-      ? trainBasePipeline()
-      : baseBookingPipeline(TYPE_CONFIG[type]);
-  const collection = type === "sports" ? SportBooking : type === "trains" ? TrainBooking : TYPE_CONFIG[type].collection;
+    : baseBookingPipeline(TYPE_CONFIG[type]);
+  const collection = type === "sports" ? SportBooking : TYPE_CONFIG[type].collection;
   const matchStage = Object.keys(dateMatch).length > 0 ? [{ $match: dateMatch }] : [];
   const [stats = {}] = await collection.aggregate([
     ...matchStage,
@@ -772,13 +559,11 @@ const ANALYTICS_LIMIT = 20000;
 export async function loadBookingFacts(dateMatch = {}) {
   const matchStage = Object.keys(dateMatch).length > 0 ? [{ $match: dateMatch }] : [];
   const perType = await Promise.all(
-    ["movies", "sports", "events", "gaming"].map(async (type) => { // trains are hidden from the dashboard
+    ["movies", "sports", "events", "gaming"].map(async (type) => {
       const pipeline = type === "sports"
         ? sportBasePipeline()
-        : type === "trains"
-          ? trainBasePipeline()
-          : [{ $match: TYPE_CONFIG[type].match }, ...baseBookingPipeline(TYPE_CONFIG[type])];
-      const collection = type === "sports" ? SportBooking : type === "trains" ? TrainBooking : TYPE_CONFIG[type].collection;
+        : [{ $match: TYPE_CONFIG[type].match }, ...baseBookingPipeline(TYPE_CONFIG[type])];
+      const collection = type === "sports" ? SportBooking : TYPE_CONFIG[type].collection;
       const rows = await collection.aggregate([
         ...matchStage,
         { $sort: { createdAt: -1 } },
@@ -943,8 +728,6 @@ export const getAdminDashboard = async (req, res) => {
         {
           $match: {
             createdAt: { $gte: yearStart, $lt: nextYearStart },
-            bookingType: { $nin: ["train", "trains"] },
-            showType: { $nin: ["train", "trains"] },
           },
         },
         {
@@ -1057,7 +840,7 @@ export const getAdminBookings = async (req, res) => {
 
   try {
     const type = String(req.params.type || "movies").toLowerCase();
-    if (!["movies", "sports", "events", "gaming", "trains"].includes(type)) {
+    if (!["movies", "sports", "events", "gaming"].includes(type)) {
       return res.status(400).json({ success: false, message: "Unsupported booking type" });
     }
 
@@ -1069,10 +852,8 @@ export const getAdminBookings = async (req, res) => {
 
     const pipeline = type === "sports"
       ? sportBasePipeline()
-      : type === "trains"
-        ? trainBasePipeline()
-        : baseBookingPipeline(TYPE_CONFIG[type]);
-    const collection = type === "sports" ? SportBooking : type === "trains" ? TrainBooking : TYPE_CONFIG[type].collection;
+      : baseBookingPipeline(TYPE_CONFIG[type]);
+    const collection = type === "sports" ? SportBooking : TYPE_CONFIG[type].collection;
 
     const filters = {};
     if (status) filters.status = status;
@@ -1179,8 +960,6 @@ export const getAdminOrders = async (req, res) => {
   if (!requireAdmin(req, res)) return;
 
   try {
-    await syncCancelledTrainRefundPayments();
-
     const page = Math.max(Number.parseInt(String(req.query.page || "1"), 10) || 1, 1);
     const limit = Math.min(Math.max(Number.parseInt(String(req.query.limit || "10"), 10) || 10, 1), 50);
     const paymentStatus = PAYMENT_STATUS_OPTIONS.includes(req.query.status)
@@ -1495,20 +1274,13 @@ export const refundAdminOrder = async (req, res) => {
     const sportBooking = movieBooking
       ? null
       : await SportBooking.findById(payment.bookingId).select("userId");
-    const trainBooking = movieBooking || sportBooking
-      ? null
-      : await TrainBooking.findById(payment.bookingId).select("userId status totalPrice cancellationDetails");
-    const booking = movieBooking || sportBooking || trainBooking;
+    const booking = movieBooking || sportBooking;
 
     if (!booking?.userId) {
       return res.status(404).json({ success: false, message: "Booking user not found" });
     }
 
-    // A cancelled train ticket returns the amount fixed at cancellation (75%).
-    const dueAmount = trainBooking?.status === "cancelled"
-      ? trainBooking.cancellationDetails?.refundAmount ?? Number(trainBooking.totalPrice || 0) * 0.75
-      : payment.amount;
-    const refundAmount = Number(Number(dueAmount || 0).toFixed(2));
+    const refundAmount = Number(Number(payment.amount || 0).toFixed(2));
     if (!Number.isFinite(refundAmount) || refundAmount <= 0) {
       return res.status(400).json({ success: false, message: "Invalid refund amount" });
     }
@@ -1615,12 +1387,6 @@ export const refundAdminOrder = async (req, res) => {
           readAt: notification.readAt,
           createdAt: notification.createdAt,
         };
-
-        await TrainBooking.findByIdAndUpdate(
-          payment.bookingId,
-          { $set: { "cancellationDetails.refundStatus": "processed" } },
-          { session }
-        );
       });
     } finally {
       session.endSession();

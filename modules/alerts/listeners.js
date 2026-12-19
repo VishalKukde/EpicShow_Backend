@@ -37,10 +37,7 @@ const sendCancellationEmail = async ({ userId, bookingId, category }) => {
   if (!user || !view) return;
 
   // Every cancellation refund waits for an admin before it reaches the wallet.
-  const refundNote =
-    category === "train" && view.refundAmount
-      ? ` A refund of ${formatAmount(view.refundAmount)} will be added to your wallet once it is approved.`
-      : " Your refund will be added to your wallet once it is approved.";
+  const refundNote = " Your refund will be added to your wallet once it is approved.";
 
   await sendAlertEmail({
     to: user.email,

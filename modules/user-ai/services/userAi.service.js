@@ -8,7 +8,6 @@ import {
   searchMoviesInDb,
   searchSportsInDb,
   searchGamingInDb,
-  searchTrainsInDb,
   searchEventsInDb,
   getUserPayments,
 } from "./mongoTools.service.js";
@@ -50,22 +49,6 @@ function extractMovieSearchTerm(text = "") {
 
   if (cleaned.length >= 2 && !stopwords.has(cleaned.toLowerCase())) {
     return cleaned;
-  }
-  return null;
-}
-
-/**
- * Extract train route (from and to stations)
- * @param {string} text
- * @returns {{ from: string, to: string }|null}
- */
-function extractTrainRoute(text = "") {
-  const match = text.match(/\bfrom\s+([a-zA-Z\s]+?)\s+to\s+([a-zA-Z\s]+?)(?:\s+(?:train|trains|express|\?|$)|$)/i);
-  if (match && match[1].trim() && match[2].trim()) {
-    return {
-      from: match[1].trim(),
-      to: match[2].trim(),
-    };
   }
   return null;
 }
@@ -163,7 +146,6 @@ function analyzeIntent(text = "", history = []) {
 
   // Category mentions
   const mentionsMovie = /\b(movie|movies|cinema|film|films|theater|theatre|movei|movi|moview|filim)\b/i.test(lower);
-  const mentionsTrain = /\b(train|trains|railway|irctc|pnr|berth|coach|station|shatabdi|rajdhani|express)\b/i.test(lower);
   const mentionsSports = /\b(sport|sports|cricket|football|match|matches|stadium|ipl|league|csk|rcb|mi)\b/i.test(lower);
   const mentionsGaming = /\b(gaming|game|games|vr|console|arcade|lan|bgmi|fifa|tournament|esports)\b/i.test(lower);
   const mentionsEvent = /\b(event|events|concert|concerts|festival|festivals|comedy|stand-?up|workshop|workshops|conference|conferences|meetup|gig|gigs)\b/i.test(lower);
@@ -173,7 +155,6 @@ function analyzeIntent(text = "", history = []) {
   let selectedCategory = null;
   if (mentionsMovie) selectedCategory = "movie";
   else if (mentionsEvent) selectedCategory = "event";
-  else if (mentionsTrain) selectedCategory = "train";
   else if (mentionsSports) selectedCategory = "sports";
   else if (mentionsGaming) selectedCategory = "gaming";
 
@@ -237,7 +218,7 @@ function analyzeIntent(text = "", history = []) {
   // Only treat the text as a title when nothing else claimed the question, so
   // "any concerts this weekend" or "how do I cancel" are not searched as movie names.
   const otherDomain =
-    mentionsTrain || mentionsSports || mentionsGaming || mentionsEvent || needsBookings || needsRefunds ||
+    mentionsSports || mentionsGaming || mentionsEvent || needsBookings || needsRefunds ||
     needsCoupons || needsWallet || needsProfile || needsPayments || isGreeting || isBookingAttempt || isPolicyOrHelp ||
     wantsBestOrTop || isUpcomingMovies || wantsBrowse;
   let particularMovieCandidate = null;
@@ -261,7 +242,7 @@ function analyzeIntent(text = "", history = []) {
     particularMovieCandidate !== null ||
     wantsBestOrTop ||
     /\b(showing|now showing|releases|what movies|popular movies|playing movies|latest movies|what to watch)\b/i.test(lower) ||
-    (isBookingAttempt && !mentionsTrain && !mentionsSports && !mentionsGaming);
+    (isBookingAttempt && !mentionsSports && !mentionsGaming);
 
   // Sports sub-intents
   const sportsKeyword = extractSportsKeyword(text, mentionsSports);
@@ -270,19 +251,6 @@ function analyzeIntent(text = "", history = []) {
   // Gaming sub-intents
   const gamingKeyword = extractGamingKeyword(text);
   const needsGaming = mentionsGaming || gamingKeyword !== null;
-
-  // Train sub-intents
-  const trainRoute = extractTrainRoute(text);
-  let trainKeyword = null;
-  if (lower.includes("rajdhani")) trainKeyword = "Rajdhani";
-  else if (lower.includes("shatabdi")) trainKeyword = "Shatabdi";
-  else if (lower.includes("karnataka")) trainKeyword = "Karnataka";
-  else if (lower.includes("coimbatore")) trainKeyword = "Coimbatore";
-  else if (lower.includes("local")) trainKeyword = "Local";
-
-  // Trains are not part of Epic AI: never queried, never answered
-  const needsTrains = false;
-  const asksAboutTrains = mentionsTrain || trainRoute !== null || trainKeyword !== null;
 
   // Events
   const needsEvents = mentionsEvent;
@@ -293,7 +261,7 @@ function analyzeIntent(text = "", history = []) {
   // Policy / how-to questions need the knowledge base; pure data questions do not
   const hasDataIntent =
     needsBookings || needsRefunds || needsPayments || needsCoupons || needsWallet || needsProfile || needsMovieCatalog ||
-    needsSports || needsGaming || needsTrains || needsEvents;
+    needsSports || needsGaming || needsEvents;
   const needsKnowledge = !isGreeting && (isPolicyOrHelp || !hasDataIntent);
 
   // Anything else: a personal question gets the user's whole account picture, an open
@@ -318,10 +286,6 @@ function analyzeIntent(text = "", history = []) {
     sportsKeyword,
     needsGaming,
     gamingKeyword,
-    needsTrains,
-    asksAboutTrains,
-    trainRoute,
-    trainKeyword,
     needsPayments,
     needsSnapshot,
     needsOverview,
@@ -337,7 +301,7 @@ function analyzeIntent(text = "", history = []) {
 /** Past replies carry whole card blocks; keep just their titles so the prompt stays small. */
 function compactHistoryText(text = "") {
   const withoutCards = text.replace(/:::([a-z-]+)([\s\S]*?)(?::::|$)/g, (_, kind, body) => {
-    const title = /^\s*(?:title|teams|trainName):\s*(.+)$/m.exec(body)?.[1]?.trim();
+    const title = /^\s*(?:title|teams):\s*(.+)$/m.exec(body)?.[1]?.trim();
     return title ? `[${kind}: ${title}]` : "";
   });
   return withoutCards.length > 500 ? withoutCards.slice(0, 500) + "…" : withoutCards;
@@ -371,7 +335,7 @@ export async function streamChatResponse({
 
     const dbQueries = [];
 
-    // 1. User Bookings (Movie, Train, Sports, Gaming)
+    // 1. User Bookings (Movie, Event, Sports, Gaming)
     if (intent.needsBookings) {
       if (isAuthenticated) {
         // Query user's bookings (specific category or all categories for most recent)
@@ -513,20 +477,6 @@ export async function streamChatResponse({
       );
     }
 
-    // 8. Train Database Queries
-    if (intent.needsTrains) {
-      dbQueries.push(
-        searchTrainsInDb({
-          from: intent.trainRoute?.from || null,
-          to: intent.trainRoute?.to || null,
-          query: intent.trainKeyword || null,
-          limit: 4,
-        }).then((res) => {
-          dynamicUserData.train_schedule = res;
-        })
-      );
-    }
-
     // 9. Events (approved + upcoming, with real ticket types and live availability)
     if (intent.needsEvents) {
       dbQueries.push(
@@ -546,7 +496,7 @@ export async function streamChatResponse({
     // and is skipped entirely for questions that are pure data lookups.
     const knowledgePromise = intent.needsKnowledge
       ? retrieveKnowledge(message, 6)
-          .then((chunks) => chunks.filter((c) => !/train|rail|irctc/i.test(`${c.file} ${c.category} ${c.title}`)).slice(0, 4))
+          .then((chunks) => chunks.slice(0, 4))
           .catch(() => [])
       : Promise.resolve([]);
 
@@ -560,7 +510,6 @@ export async function streamChatResponse({
       knowledgeChunks,
       dynamicUserData: Object.keys(dynamicUserData).length > 0 ? dynamicUserData : null,
       isBookingAttempt: intent.isBookingAttempt,
-      asksAboutTrains: intent.asksAboutTrains,
     });
 
     // 11. Format conversation history

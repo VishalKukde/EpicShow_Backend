@@ -1,11 +1,9 @@
 import mongoose from "mongoose";
 import MovieBooking from "../../movies/models/Booking.js";
-import TrainBooking from "../../trains/models/TrainBooking.js";
 import SportBooking from "../../sports/models/Booking.js";
 import Movie from "../../movies/models/Movie.js";
 import Sport from "../../sports/models/Sport.js";
 import Gaming from "../../gaming/models/Gaming.js";
-import Train from "../../trains/models/Train.js";
 import Payment from "../../movies/models/Payment.js";
 import UserCoupon from "../../offers/model/UserCoupon.js";
 import User from "../../user/model/User.js";
@@ -79,7 +77,7 @@ const clip = (text, max = 220) => {
 /**
  * Retrieve recent bookings strictly scoped to the authenticated user ID
  * @param {string|object} userId
- * @param {string|null} category - "movie" | "train" | "sports" | "gaming" | null
+ * @param {string|null} category - "movie" | "sports" | "gaming" | null
  * @param {number} limit
  * @returns {Promise<object>}
  */
@@ -99,7 +97,6 @@ export async function getUserBookings(userId, category = null, limit = 5) {
     const catLower = category ? category.toLowerCase().trim() : null;
 
     let enrichedMovieBookings = [];
-    let formattedTrainBookings = [];
     let formattedSportBookings = [];
     let formattedGamingBookings = [];
 
@@ -141,41 +138,6 @@ export async function getUserBookings(userId, category = null, limit = 5) {
           };
         })
       );
-    }
-
-    // 2. Train bookings
-    if (false) {
-      // Train bookings are intentionally left out of Epic AI
-      try {
-        const userQuery = mongoose.Types.ObjectId.isValid(stringId)
-          ? { $or: [{ userId: new mongoose.Types.ObjectId(stringId) }, { userId: stringId }] }
-          : { userId: stringId };
-
-        const trainBookings = await TrainBooking.find(userQuery)
-          .populate("trainId", "trainName trainNumber fromStation toStation")
-          .sort({ createdAt: -1 })
-          .limit(limit)
-          .lean();
-
-        formattedTrainBookings = trainBookings.map((tb) => {
-          const train = tb.trainId || {};
-          return {
-            category: "train",
-            categoryLabel: "Train Ticket",
-            bookingId: String(tb._id),
-            pnr: tb.pnr || "N/A",
-            title: train.trainName ? `${train.trainName} #${train.trainNumber || ""}` : "Train Journey",
-            route: train.fromStation && train.toStation ? `${train.fromStation} ➔ ${train.toStation}` : "Express Route",
-            date: tb.journeyDate ? new Date(tb.journeyDate).toLocaleDateString("en-IN") : "Scheduled Date",
-            seats: tb.seats && tb.seats.length ? tb.seats.join(", ") : "Allocated Berth",
-            amount: tb.totalPrice ? `₹${tb.totalPrice}` : "Paid",
-            status: tb.status === "confirmed" || tb.status === "paid" ? "Confirmed" : tb.status || "Confirmed",
-            createdAt: tb.createdAt,
-          };
-        });
-      } catch (trainErr) {
-        console.warn("[User AI Mongo] Error querying train bookings:", trainErr.message);
-      }
     }
 
     // 3. Sports bookings
@@ -282,7 +244,6 @@ export async function getUserBookings(userId, category = null, limit = 5) {
     const combined = [
       ...formattedEventBookings,
       ...enrichedMovieBookings,
-      ...formattedTrainBookings,
       ...formattedSportBookings,
       ...formattedGamingBookings,
     ]
@@ -744,99 +705,6 @@ export async function searchGamingInDb({ query = null, limit = 5 } = {}) {
     };
   } catch (error) {
     console.error("[User AI Mongo] searchGamingInDb error:", error.message);
-    return {
-      found: false,
-      count: 0,
-      items: [],
-      error: error.message,
-    };
-  }
-}
-
-/**
- * Search trains strictly from MongoDB database
- * ZERO dummy data or placeholders.
- * @param {object} options
- * @param {string|null} options.query - Train name or number
- * @param {string|null} options.from - From station
- * @param {string|null} options.to - To station
- * @param {number} options.limit
- * @returns {Promise<object>}
- */
-export async function searchTrainsInDb({
-  query = null,
-  from = null,
-  to = null,
-  limit = 5,
-} = {}) {
-  try {
-    if (mongoose.connection.readyState !== 1) {
-      return { found: false, count: 0, items: [], message: "Database not connected." };
-    }
-
-    const filter = { isActive: true };
-
-    if (from && to) {
-      filter.fromStation = { $regex: from.trim(), $options: "i" };
-      filter.toStation = { $regex: to.trim(), $options: "i" };
-    } else if (from) {
-      filter.fromStation = { $regex: from.trim(), $options: "i" };
-    } else if (to) {
-      filter.toStation = { $regex: to.trim(), $options: "i" };
-    } else if (query && typeof query === "string" && query.trim()) {
-      const cleanQuery = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").trim();
-      filter.$or = [
-        { trainName: { $regex: cleanQuery, $options: "i" } },
-        { trainNumber: { $regex: cleanQuery, $options: "i" } },
-        { fromStation: { $regex: cleanQuery, $options: "i" } },
-        { toStation: { $regex: cleanQuery, $options: "i" } },
-        { trainType: { $regex: cleanQuery, $options: "i" } },
-      ];
-    }
-
-    const trains = await Train.find(filter)
-      .sort({ rating: -1, createdAt: -1 })
-      .limit(limit)
-      .lean();
-
-    if (!trains || trains.length === 0) {
-      return {
-        found: false,
-        query: query || (from && to ? `${from} to ${to}` : null),
-        count: 0,
-        items: [],
-        message: query || (from && to)
-          ? `No trains matching the criteria were found in EpicShow's database.`
-          : "No trains found in database.",
-      };
-    }
-
-    const formatted = trains.map((t) => ({
-      id: String(t._id),
-      trainNumber: t.trainNumber,
-      trainName: t.trainName,
-      fromStation: t.fromStation,
-      toStation: t.toStation,
-      route: `${t.fromStation} ➔ ${t.toStation}`,
-      trainType: t.trainType,
-      departureTime: t.departureTime,
-      arrivalTime: t.arrivalTime,
-      duration: t.duration,
-      price: t.price !== undefined ? `₹${t.price}` : "",
-      availableSeats: t.availableSeats ?? 0,
-      rating: t.rating ? `${t.rating.toFixed(1)} ★` : "",
-      operatingDays: Array.isArray(t.operatingDays) ? t.operatingDays.join(", ") : "",
-      amenities: Array.isArray(t.amenities) ? t.amenities.join(", ") : "",
-    }));
-
-    return {
-      found: true,
-      query: query || (from && to ? `${from} to ${to}` : null),
-      count: formatted.length,
-      items: formatted,
-    };
-  } catch (error) {
-    console.error("[User AI Mongo] searchTrainsInDb error:", error.message);
     return {
       found: false,
       count: 0,
