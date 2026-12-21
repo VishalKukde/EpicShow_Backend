@@ -8,6 +8,7 @@ import { sendPasswordChangedEmail } from "../../../utils/email.js";
 import { parseUserAgent, getClientIp } from "../../../utils/parseUserAgent.js";
 import User from "../../user/model/User.js";
 import UserSession from "../../user/model/UserSession.js";
+import Passkey from "../model/Passkey.js";
 import { isRegistrationEnabled } from "../../platform/service/platform.service.js";
 import { resolveReferral } from "../../referral/service/referral.service.js";
 
@@ -90,8 +91,12 @@ export const login = asyncHandler(async (req, res) => {
         });
     }
 
+    await startSession(req, res, user, Boolean(rememberMe));
+});
+
+/** Signs this device in: a new session, its two cookies and the user's details. Shared with passkey sign-in. */
+export const startSession = async (req, res, user, remember) => {
     const sessionId = crypto.randomUUID();
-    const remember = Boolean(rememberMe);
     const refreshExpiresIn = remember ? "7d" : "1d";
     const refreshMaxAge = remember ? 7 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
 
@@ -143,7 +148,7 @@ export const login = asyncHandler(async (req, res) => {
             rewardPoints: user.rewardPoints,
         },
     });
-});
+};
 
 export const refresh = asyncHandler(async (req, res) => {
     const refreshToken = req.cookies.refreshToken;
@@ -283,6 +288,9 @@ export const changePassword = asyncHandler(async (req, res) => {
             $unset: { passwordResetTokenHash: 1, passwordResetExpires: 1 },
         }
     );
+
+    // A changed password also removes fingerprint sign-ins, so nobody keeps a way in.
+    await Passkey.deleteMany({ userId: user._id });
 
     // Revoke all active sessions on password change
     await UserSession.updateMany(

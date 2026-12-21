@@ -8,6 +8,7 @@ import { findOwnTicket, findTicket } from "../service/ticket-status.service.js";
 import Booking from "../../movies/models/Booking.js";
 import SportBooking from "../../sports/models/Booking.js";
 import { loadBookingView } from "../../alerts/services/booking-view.service.js";
+import { findPass } from "../service/pass.service.js";
 
 const verifyUrl = (req, token) =>
   `${req.protocol}://${req.get("host")}/tickets/verify/${token}`;
@@ -96,7 +97,12 @@ export const verifyTicket = async (req, res) => {
       return res.status(400).json({ valid: false, reason: "Not a genuine EpicShow ticket" });
     }
 
-    const ticket = await findTicket(parsed.kind, parsed.bookingId);
+    // A seat pass is checked against its booking, and names only its own seats.
+    const pass = parsed.kind === "p" ? await findPass(parsed.bookingId) : null;
+    if (parsed.kind === "p" && !pass) {
+      return res.status(410).json({ valid: false, reason: "This seat pass was withdrawn" });
+    }
+    const ticket = await findTicket(pass?.kind || parsed.kind, pass?.bookingId || parsed.bookingId);
     if (!ticket) {
       return res.status(404).json({ valid: false, reason: "Booking not found" });
     }
@@ -104,7 +110,7 @@ export const verifyTicket = async (req, res) => {
     return res.json({
       valid: ticket.valid,
       reason: ticket.reason,
-      ticket: await staffView(ticket),
+      ticket: { ...(await staffView(ticket)), ...(pass && { seats: pass.seats }) },
     });
   } catch (error) {
     console.error("Ticket verification error:", error);

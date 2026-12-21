@@ -28,6 +28,15 @@ import {
   resetPasswordLimiter,
 } from "../../../middleware/rateLimit.middleware.js";
 import { forgotPassword, resetPassword } from "../controller/password-reset.controller.js";
+import { listPasskeys, loginOptions, loginVerify, registerOptions, registerVerify, removePasskey } from "../controller/passkey.controller.js";
+
+// Fingerprint / face sign-in.
+router.post("/passkeys/login/options", loginIpLimiter, loginOptions);
+router.post("/passkeys/login", loginIpLimiter, loginVerify);
+router.get("/passkeys", requireAccessToken, listPasskeys);
+router.post("/passkeys/register/options", requireAccessToken, loginIpLimiter, registerOptions);
+router.post("/passkeys/register", requireAccessToken, registerVerify);
+router.delete("/passkeys/:id", requireAccessToken, removePasskey);
 
 router.post("/register", registerLimiter, register);
 router.post("/login", loginIpLimiter, loginAccountLimiter, login);

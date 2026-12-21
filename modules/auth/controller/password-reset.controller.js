@@ -2,6 +2,7 @@ import crypto from "crypto";
 import asyncHandler from "../../../utils/asyncHandler.js";
 import { escapeHtml, sendEmail, sendPasswordChangedEmail } from "../../../utils/email.js";
 import User from "../../user/model/User.js";
+import Passkey from "../model/Passkey.js";
 import UserSession from "../../user/model/UserSession.js";
 
 /**
@@ -108,6 +109,7 @@ export const resetPassword = asyncHandler(async (req, res) => {
     user.$inc("tokenVersion", 1);
     await user.save({ validateBeforeSave: false });
 
+    await Passkey.deleteMany({ userId: user._id });
     await UserSession.updateMany({ userId: user._id, status: "active" }, { status: "revoked" });
 
     sendPasswordChangedEmail({ to: user.email, name: user.name, changedAt: new Date() }).catch((error) => {

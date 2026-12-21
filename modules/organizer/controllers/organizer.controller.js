@@ -13,6 +13,8 @@ import crypto from "node:crypto";
 import Organization from "../models/Organization.js";
 import OrganizationMember, { ORG_ROLES } from "../models/OrganizationMember.js";
 import CheckIn from "../models/CheckIn.js";
+import TicketPass from "../../tickets/models/TicketPass.js";
+import { activePasses, categoriesOf, findPass, seatTiers, unsharedSeats } from "../../tickets/service/pass.service.js";
 import AuditLog from "../models/AuditLog.js";
 import { actorOf, fail, isAssignedOnly, listingScope, loadMemberships, permissionsOf } from "../services/access.js";
 import { audit } from "../services/audit.js";
@@ -518,42 +520,74 @@ const admit = async (req, raw, at = null) => {
   // The QR holds a verify URL; accept either the URL or the bare token.
   const token = String(raw || "").split("/").pop().split("?")[0];
   const parsed = readTicketToken(token);
-  if (!parsed || parsed.kind !== "b") return { status: 400, body: { result: "invalid", reason: "Not a genuine EpicShow event ticket" } };
+  const fake = { status: 400, body: { result: "invalid", reason: "Not a genuine EpicShow event ticket" } };
+  if (!parsed || parsed.kind === "s") return fake;
 
-  const ticket = await findTicket("b", parsed.bookingId);
+  // A seat pass admits only its own seats; the booking's code admits the ones not passed on.
+  const pass = parsed.kind === "p" ? await findPass(parsed.bookingId) : null;
+  if (parsed.kind === "p" && !pass) return { status: 409, body: { result: "invalid", reason: "This seat pass was withdrawn" } };
+  if (pass && pass.kind !== "b") return fake;
+
+  const ticket = await findTicket("b", pass?.bookingId || parsed.bookingId);
   const booking = ticket?.booking;
   if (!booking || booking.showType !== "event") return { status: 404, body: { result: "invalid", reason: "Ticket not found" } };
 
   // The listing must belong to this organization and, for staff, be one assigned to them.
-  // The listing check and the attendee lookup do not depend on each other, so run them together.
-  const [event, holder] = await Promise.all([
+  // These lookups do not depend on each other, so run them together.
+  const [event, holder, passes] = await Promise.all([
     Event.findOne({ $and: [listingScope(req), { _id: booking.itemId }] }).select("title").lean(),
     idOf(booking.userId) ? User.findById(booking.userId).select("name email").lean() : null,
+    pass ? [] : activePasses(booking._id),
   ]);
   if (!event) return { status: 403, body: { result: "wrong_event", reason: "This ticket is not for one of your assigned listings" } };
   if (!ticket.valid) return { status: 409, body: { result: "invalid", reason: ticket.reason, listing: event.title } };
 
-  const tickets = Math.max(booking.seatIds?.length || 0, 1);
-  const who = { attendee: { name: holder?.name || "Guest", email: maskEmail(holder?.email) }, categories: (booking.tickets || []).map((t) => ({ name: t.name, quantity: t.quantity })) };
-  try {
-    // The unique booking index makes a second scan fail even if two arrive together.
-    await CheckIn.create({
-      bookingId: booking._id,
-      listingId: event._id,
-      organizationId: req.org._id,
-      ticketCount: tickets,
-      scannedBy: req.scanner ? null : req.user._id,
-      scannerStaffId: req.scanner ? req.scanner._id : null,
-      scannedByName: req.user.name || "",
-      ...(at && { scannedAt: at, offline: true }),
-    });
-  } catch (error) {
-    if (error?.code !== 11000) throw error;
-    const first = await CheckIn.findOne({ bookingId: booking._id }).lean();
-    return { status: 409, body: { result: "duplicate", reason: "Already checked in", at: first?.scannedAt, by: first?.scannedByName, listing: event.title, ...who } };
-  }
+  const mine = pass ? pass.seats : unsharedSeats(booking, passes);
+  if (!mine.length) return { status: 409, body: { result: "invalid", reason: "These seats were sent to others as passes", listing: event.title } };
 
-  return { status: 200, body: { result: "ok", listing: event.title, ...who, tickets, seats: booking.seatIds, date: booking.date, slot: booking.slot } };
+  const name = holder?.name || "Guest";
+  const who = (seats) => ({
+    attendee: { name: pass ? `${pass.name || "Guest"} (from ${name})` : name, email: maskEmail(holder?.email) },
+    categories: categoriesOf(booking, seats).map(({ name: tier, quantity }) => ({ name: tier, quantity })),
+  });
+  const tiers = seatTiers(booking);
+
+  // Two passes of one booking can be scanned at the same moment before any record exists; the loser tries again.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const record = await CheckIn.findOne({ bookingId: booking._id }).lean();
+    // A record without a seat list was made before passes existed: the whole booking is in.
+    const inside = new Set(record ? (record.seatsIn?.length ? record.seatsIn : mine) : []);
+    const entering = mine.filter((seat) => !inside.has(seat));
+    if (!entering.length) {
+      return { status: 409, body: { result: "duplicate", reason: "Already checked in", at: record.scannedAt, by: record.scannedByName, listing: event.title, ...who(mine) } };
+    }
+    try {
+      // Adds the seats only if none of them is already in, so a second scan fails even if two arrive together.
+      await CheckIn.updateOne(
+        { bookingId: booking._id, "seatsIn.0": { $exists: true }, seatsIn: { $nin: entering } },
+        {
+          $addToSet: { seatsIn: { $each: entering } },
+          $push: { seatKeys: { $each: entering.map((seat) => tiers.get(seat)).filter(Boolean) } },
+          $inc: { ticketCount: entering.length },
+          $setOnInsert: {
+            listingId: event._id,
+            organizationId: req.org._id,
+            scannedBy: req.scanner ? null : req.user._id,
+            scannerStaffId: req.scanner ? req.scanner._id : null,
+            scannedByName: req.user.name || "",
+            scannedAt: at || new Date(),
+            offline: Boolean(at),
+          },
+        },
+        { upsert: true, timestamps: false }
+      );
+    } catch (error) {
+      if (error?.code !== 11000) throw error;
+      continue;
+    }
+    return { status: 200, body: { result: "ok", listing: event.title, ...who(entering), tickets: entering.length, seats: entering.filter((s) => s !== "ENTRY"), date: booking.date, slot: booking.slot } };
+  }
+  return { status: 409, body: { result: "duplicate", reason: "Already checked in", listing: event.title, ...who(mine) } };
 };
 
 export const checkIn = handle(async (req, res) => {
@@ -588,24 +622,39 @@ export const offlinePack = handle(async (req, res) => {
     ? await Booking.find({ showType: "event", status: "paid", itemId: { $in: ids } }).select("_id itemId userId seatIds tickets").limit(20000).lean()
     : [];
   const bookingIds = bookings.map((b) => b._id);
-  const [paid, done, users] = await Promise.all([
+  const [paid, done, users, passes] = await Promise.all([
     Payment.find({ bookingId: { $in: bookingIds }, status: "success" }).select("bookingId").lean(),
-    CheckIn.find({ bookingId: { $in: bookingIds } }).select("bookingId").lean(),
+    CheckIn.find({ bookingId: { $in: bookingIds } }).select("bookingId seatsIn").lean(),
     User.find({ _id: { $in: [...new Set(bookings.map((b) => String(b.userId)).filter(Boolean))] } }).select("name").lean(),
+    TicketPass.find({ bookingId: { $in: bookingIds }, revokedAt: null }).lean(),
   ]);
   const paidSet = new Set(paid.map((p) => String(p.bookingId)));
-  const doneSet = new Set(done.map((d) => String(d.bookingId)));
+  const inside = new Map(done.map((d) => [String(d.bookingId), d.seatsIn]));
   const names = new Map(users.map((u) => [String(u._id), u.name]));
+  const shared = new Map();
+  for (const p of passes) shared.set(String(p.bookingId), [...(shared.get(String(p.bookingId)) || []), p]);
+
   const tickets = bookings
     .filter((b) => paidSet.has(String(b._id)))
-    .map((b) => ({
-      h: crypto.createHash("sha256").update(createTicketToken("b", b._id)).digest("hex").slice(0, 16),
-      l: String(b.itemId),
-      n: names.get(String(b.userId)) || "Guest",
-      c: (b.tickets || []).map((t) => `${t.name} x${t.quantity}`).join(", "),
-      t: Math.max(b.seatIds?.length || 0, 1),
-      ci: doneSet.has(String(b._id)),
-    }));
+    .flatMap((b) => {
+      const id = String(b._id);
+      const seatsIn = inside.get(id);
+      const holder = names.get(String(b.userId)) || "Guest";
+      const entry = (kind, codeId, seats, label) => ({
+        h: crypto.createHash("sha256").update(createTicketToken(kind, codeId)).digest("hex").slice(0, 16),
+        l: String(b.itemId),
+        n: label,
+        c: categoriesOf(b, seats).map((t) => `${t.name} x${t.quantity}`).join(", "),
+        t: seats.length,
+        // A record without a seat list means everyone on the booking is already in.
+        ci: inside.has(id) && (!seatsIn?.length || seats.every((s) => seatsIn.includes(s))),
+      });
+      const own = unsharedSeats(b, shared.get(id) || []);
+      return [
+        ...(own.length ? [entry("b", b._id, own, holder)] : []),
+        ...(shared.get(id) || []).map((p) => entry("p", p._id, p.seats, `${p.name || "Guest"} (from ${holder})`)),
+      ];
+    });
   res.json({ generatedAt: new Date().toISOString(), listings: listings.map((l) => ({ id: String(l._id), title: l.title })), tickets });
 });
 
@@ -628,8 +677,10 @@ export const checkInStats = handle(async (req, res) => {
       { $match: { listingId: { $in: ids } } },
       { $lookup: { from: Booking.collection.name, localField: "bookingId", foreignField: "_id", as: "b" } },
       { $unwind: "$b" },
-      { $unwind: "$b.tickets" },
-      { $group: { _id: { l: "$listingId", k: "$b.tickets.key" }, qty: { $sum: "$b.tickets.quantity" } } },
+      // Older records have no seat list, so the whole booking counts.
+      { $project: { listingId: 1, rows: { $cond: [{ $gt: [{ $size: { $ifNull: ["$seatKeys", []] } }, 0] }, { $map: { input: "$seatKeys", as: "k", in: { key: "$$k", quantity: 1 } } }, { $ifNull: ["$b.tickets", []] }] } } },
+      { $unwind: "$rows" },
+      { $group: { _id: { l: "$listingId", k: "$rows.key" }, qty: { $sum: "$rows.quantity" } } },
     ]),
   ]);
   const a = new Map(admitted.map((r) => [String(r._id), r]));
@@ -696,10 +747,10 @@ export const checkInEntries = handle(async (req, res) => {
       listingId: String(r.listingId),
       listing: titles.get(String(r.listingId)) || "",
       ticketCount: r.ticketCount,
-      seats: r.b.seatIds || [],
+      seats: r.seatsIn?.length ? r.seatsIn.filter((s) => s !== "ENTRY") : r.b.seatIds || [],
       date: r.b.date,
       slot: r.b.slot,
-      categories: (r.b.tickets || []).map((t) => ({ key: t.key, name: t.name, quantity: t.quantity })),
+      categories: r.seatsIn?.length ? categoriesOf(r.b, r.seatsIn) : (r.b.tickets || []).map((t) => ({ key: t.key, name: t.name, quantity: t.quantity })),
       attendee: { name: user?.name || "Guest", email: maskEmail(user?.email) },
     };
   });

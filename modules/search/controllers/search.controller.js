@@ -146,7 +146,13 @@ const CATEGORIES = [
 export const searchCatalog = async (req, res) => {
   try {
     const query = readText(req.query.q);
-    const city = readText(req.query.city);
+    // One city, or several separated by commas.
+    const cities = (typeof req.query.city === "string" ? req.query.city : "")
+      .split(",")
+      .map(readText)
+      .filter(Boolean)
+      .slice(0, 20);
+    const city = cities.join(",");
     const date = readText(req.query.date);
     const limit = Math.min(Math.max(Math.trunc(Number(req.query.limit)) || DEFAULT_LIMIT, 1), MAX_LIMIT);
 
@@ -165,7 +171,7 @@ export const searchCatalog = async (req, res) => {
 
     const params = {
       regex,
-      city: city ? new RegExp(`^\\s*${escapeRegex(city)}\\s*$`, "i") : null,
+      city: cities.length ? new RegExp(`^\\s*(?:${cities.map(escapeRegex).join("|")})\\s*$`, "i") : null,
       date,
       limit,
       today: todayInIndia(),

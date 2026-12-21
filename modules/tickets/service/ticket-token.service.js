@@ -2,7 +2,7 @@
 import crypto from "node:crypto";
 
 const VERSION = "v1";
-const TOKEN_PATTERN = /^v1\.([bs])\.([a-f\d]{24})\.([A-Za-z0-9_-]{43})$/;
+const TOKEN_PATTERN = /^v1\.([bsp])\.([a-f\d]{24})\.([A-Za-z0-9_-]{43})$/;
 
 // A key of its own, so a ticket signature can never stand in for a login token.
 // Set TICKET_QR_SECRET to rotate it apart from the login secret.
@@ -17,7 +17,7 @@ const signingKey = () => {
 const sign = (payload) =>
   crypto.createHmac("sha256", signingKey()).update(payload).digest("base64url");
 
-/** kind: "b" (movie, event, gaming), "s" (sport). */
+/** kind: "b" (movie, event, gaming), "s" (sport), "p" (a seat pass, carrying the pass id). */
 export const createTicketToken = (kind, bookingId) => {
   const payload = `${VERSION}.${kind}.${String(bookingId)}`;
   return `${payload}.${sign(payload)}`;
