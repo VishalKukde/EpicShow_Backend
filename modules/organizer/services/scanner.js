@@ -10,7 +10,13 @@ const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I
 
 export const newScanCode = () => crypto.randomBytes(9).toString("base64url");
 
-export const newStaffId = () => Array.from(crypto.randomBytes(8), (b) => ALPHABET[b % ALPHABET.length]).join("");
+/** Five characters, always a mix of letters and numbers. */
+export const newStaffId = () => {
+  for (;;) {
+    const id = Array.from({ length: 5 }, () => ALPHABET[crypto.randomInt(ALPHABET.length)]).join("");
+    if (/[A-Z]/.test(id) && /\d/.test(id)) return id;
+  }
+};
 
 export const cleanStaffId = (value) => String(value || "").trim().toUpperCase().replace(/\s+/g, "");
 
@@ -18,8 +24,13 @@ export const cleanStaffId = (value) => String(value || "").trim().toUpperCase().
 export const hashStaffId = (organizationId, staffId) =>
   crypto.createHmac("sha256", secret()).update(`${organizationId}:${cleanStaffId(staffId)}`).digest("hex");
 
+/** Finds a staff ID across every organization, for signing in without the scanner link. */
+export const lookupStaffId = (staffId) => crypto.createHmac("sha256", secret()).update(`staff-lookup:${cleanStaffId(staffId)}`).digest("hex");
+
+export const normalizeName = (v) => String(v || "").normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+
 export const sameName = (a, b) => {
-  const norm = (v) => String(v || "").normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+  const norm = normalizeName;
   return Boolean(norm(a)) && norm(a) === norm(b);
 };
 
