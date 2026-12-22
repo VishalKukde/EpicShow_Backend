@@ -12,6 +12,7 @@ import {
   getUserPayments,
 } from "./mongoTools.service.js";
 import { buildUserAiSystemPrompt } from "../prompts/userAi.prompt.js";
+import { cancelHelpReply, wantsToCancel } from "./cancelHelp.service.js";
 
 /**
  * Extract candidate movie title or keyword from user query
@@ -329,6 +330,13 @@ export async function streamChatResponse({
     const userId = user?._id || user?.id || null;
     const userName = user?.name || null;
     const isAuthenticated = Boolean(userId);
+
+    // Cancelling is answered from the database alone: the model never picks or cancels a booking.
+    if (wantsToCancel(message)) {
+      onChunk(await cancelHelpReply(userId, message));
+      onDone();
+      return;
+    }
 
     const intent = analyzeIntent(message, history);
     const dynamicUserData = {};

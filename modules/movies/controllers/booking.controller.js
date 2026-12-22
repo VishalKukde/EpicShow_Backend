@@ -4,6 +4,7 @@ import Movie from "../models/Movie.js";
 import Event from "../../event/models/Event.js";
 import Gaming from "../../gaming/models/Gaming.js";
 import BookedSeat from "../models/BookedSeat.js";
+import CheckIn from "../../organizer/models/CheckIn.js";
 import User from "../../user/model/User.js";
 import RewardTransaction from "../../wallet/model/RewardTransaction.js";
 import { emitSeatUnlocked } from "../socket/show.socket.js";
@@ -372,6 +373,11 @@ export const cancelBooking = async (req, res) => {
 
       if (!showStartsAt || showStartsAt <= new Date()) {
         throw createHttpError("Cannot cancel a show that has already started", 400);
+      }
+
+      // One person already inside is enough: the booking is refunded as a whole or not at all.
+      if (await CheckIn.exists({ bookingId: booking._id }).session(session)) {
+        throw createHttpError("This ticket has already been scanned at the entry, so it cannot be cancelled.", 400);
       }
 
       const payment = await Payment.findOne({

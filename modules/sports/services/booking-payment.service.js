@@ -5,6 +5,7 @@ import PaymentOrder from "../../../models/PaymentOrder.js";
 import { consumePaymentOrder } from "../../../utils/paymentOrder.js";
 import { emitAppEvent } from "../../../utils/appEvents.js";
 import BookedSeat from "../../movies/models/BookedSeat.js";
+import CheckIn from "../../organizer/models/CheckIn.js";
 import Payment from "../../movies/models/Payment.js";
 import User from "../../user/model/User.js";
 import RewardTransaction from "../../wallet/model/RewardTransaction.js";
@@ -328,6 +329,9 @@ export const cancelPaidBooking = async ({ res, Model, booking, startsAt, onCance
         { new: true, session }
       );
       if (!cancelled) throw createHttpError("Booking cannot be cancelled", 400);
+      if (await CheckIn.exists({ bookingId: booking._id }).session(session)) {
+        throw createHttpError("This ticket has already been scanned at the entry, so it cannot be cancelled.", 400);
+      }
 
       const payment = await Payment.findOne({
         bookingId: booking._id,

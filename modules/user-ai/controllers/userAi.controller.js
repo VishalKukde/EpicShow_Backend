@@ -1,6 +1,7 @@
 import jwt from "jsonwebtoken";
 import User from "../../user/model/User.js";
 import { streamChatResponse } from "../services/userAi.service.js";
+import { getCancelPreview } from "../services/cancelHelp.service.js";
 
 // Short-lived cache so a chat of several messages does not hit the users collection every time
 const USER_CACHE_MS = 60_000;
@@ -113,6 +114,18 @@ export async function handleChatStream(req, res) {
       }
     },
   });
+}
+
+/** What the chat's cancel card shows before asking for confirmation. */
+export async function handleCancelPreview(req, res) {
+  try {
+    const preview = await getCancelPreview(req.user.id, req.params.id);
+    if (!preview) return res.status(404).json({ success: false, message: "Booking not found" });
+    return res.json({ success: true, data: preview });
+  } catch (error) {
+    console.error("[User AI Controller] Cancel preview failed:", error.message);
+    return res.status(500).json({ success: false, message: "Could not load this booking" });
+  }
 }
 
 /**

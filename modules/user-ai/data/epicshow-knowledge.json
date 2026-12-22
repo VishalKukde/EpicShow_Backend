@@ -148,7 +148,7 @@
       "time limit",
       "cancel booking"
     ],
-    "content": "Movie tickets can be cancelled up to 2 hours before the scheduled showtime. Sports and gaming slots can be cancelled up to 12 hours prior to the slot start. Bookings made with special non-refundable promotional discount codes cannot be cancelled."
+    "content": "Movie, event, sports and gaming bookings can be cancelled any time before the show or session starts, with no cancellation charge. A booking cannot be cancelled once it has started or once any of its tickets has been scanned at the entry. The whole booking is cancelled, not single seats."
   },
   {
     "id": "refund-timeline-process",

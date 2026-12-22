@@ -11,7 +11,7 @@ EpicShow was built to eliminate the frustration of fragmented ticketing apps. In
 - **Unified Account & Wallet**: One profile, one wallet balance, and unified booking management.
 - **Zero-Friction Checkout**: Instant digital e-tickets with encrypted QR codes for walk-in entry.
 - **Real-Time Live Seat Locking**: Live interactive seat maps powered by WebSockets ensure that seats you select are locked exclusively for you during checkout.
-- **Transparent Policies**: Upfront pricing, clear cancellation windows, and instant wallet refunds within 60 seconds.
+- **Transparent Policies**: Upfront pricing, cancellation any time before the show starts, and refunds to your EpicShow Wallet after approval.
 
 ## Platform Features & Capabilities
 - **EpicShow AI Assistant ("Ask Epic AI")**: An intelligent in-app companion powered by Google Gemini and hybrid RAG semantic search that answers platform questions, explains booking policies, and presents upcoming titles in rich interactive UI cards.
