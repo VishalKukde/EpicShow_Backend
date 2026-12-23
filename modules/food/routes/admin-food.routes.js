@@ -14,6 +14,8 @@ router.get("/orders/:id", c.getOrder);
 router.patch("/orders/:id", c.overrideOrder);
 router.get("/reports", c.reports);
 router.get("/items", c.listItems);
+router.post("/items", c.createItem);
+router.patch("/items/:id", c.updateItem);
 router.patch("/items/:id/disable", c.disableItem);
 router.get("/templates", c.listTemplates);
 router.post("/templates", c.createTemplate);

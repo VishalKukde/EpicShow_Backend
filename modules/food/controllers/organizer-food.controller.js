@@ -176,7 +176,7 @@ export const summary = async (req, res) => {
 
 /* ------------------------------ menu ------------------------------ */
 
-const readItemBody = (body, { partial }) => {
+export const readItemBody = (body, { partial }) => {
   const out = {};
   const has = (key) => body[key] !== undefined;
 
@@ -209,7 +209,7 @@ const readItemBody = (body, { partial }) => {
 };
 
 /** Blank / null means unlimited. */
-const parseStock = (value) => {
+export const parseStock = (value) => {
   if (value === null || value === "" || value === undefined) return null;
   const n = Number(value);
   if (!Number.isInteger(n) || n < 0 || n > 100000) {

@@ -17,6 +17,7 @@ import {
   toRupees,
 } from "../services/food-order.service.js";
 import { buildOrderFilter, MAX_EXPORT_ROWS, ordersToCsv, parsePage, parseRange } from "../services/food-query.service.js";
+import { readItemBody } from "./organizer-food.controller.js";
 
 const fail = (res, error, fallback) => {
   if (!error.statusCode) console.error(fallback, error);
@@ -210,6 +211,116 @@ export const listItems = async (req, res) => {
     res.json({ items: items.map(serializeFoodItem) });
   } catch (error) {
     return fail(res, error, "Failed to load the menu");
+  }
+};
+
+/** Theatres named by the request: every theatre (`allTheatres`) or the listed `theatreIds`. */
+const pickTheatres = async (body, { required }) => {
+  const bad = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
+  if (body?.allTheatres === true) {
+    const all = await Seat.find().select("cinemaId name organizationId").lean();
+    if (required && all.length === 0) throw bad("No theatres found", 404);
+    return all;
+  }
+  const wanted = [...new Set((Array.isArray(body?.theatreIds) ? body.theatreIds : []).map(String).filter(Boolean))];
+  if (wanted.length === 0) {
+    if (required) throw bad("Choose All theatres or at least one theatre");
+    return [];
+  }
+  if (wanted.length > 200) throw bad("Too many theatres selected");
+  const found = await Seat.find({ cinemaId: { $in: wanted } }).select("cinemaId name organizationId").lean();
+  if (found.length !== wanted.length) throw bad("Theatre not found", 404);
+  return found;
+};
+
+/**
+ * Put one copy of an item on each theatre. A theatre is skipped when it has no organizer linked
+ * (items must belong to one) or already has an item with the same name. Copies are independent,
+ * so each theatre can later change its own price, stock and availability.
+ */
+const copyToTheatres = async (data, theatres) => {
+  const existing = await FoodItem.find({ theatreId: { $in: theatres.map((t) => t.cinemaId) }, isDeleted: false }).select("name theatreId").lean();
+  const taken = new Set(existing.map((i) => `${i.theatreId}|${i.name.trim().toLowerCase()}`));
+  const docs = [];
+  const skipped = [];
+  for (const theatre of theatres) {
+    if (!theatre.organizationId) {
+      skipped.push({ theatre: theatre.name, reason: "No organizer linked (see the Theatres tab)" });
+      continue;
+    }
+    if (taken.has(`${theatre.cinemaId}|${data.name.trim().toLowerCase()}`)) {
+      skipped.push({ theatre: theatre.name, reason: "Already on this menu" });
+      continue;
+    }
+    docs.push({ ...data, theatreId: theatre.cinemaId, organizationId: theatre.organizationId });
+  }
+  const created = docs.length ? await FoodItem.insertMany(docs) : [];
+  return { created, skipped };
+};
+
+// POST /admin/food/items { allTheatres?: true, theatreIds?: string[], ...item }  (one copy per theatre)
+export const createItem = async (req, res) => {
+  try {
+    const theatres = await pickTheatres(req.body, { required: true });
+    const data = readItemBody(req.body || {}, { partial: false });
+    const { created, skipped } = await copyToTheatres(data, theatres);
+    if (created.length === 0) {
+      return res.status(409).json({ message: `Nothing was added. ${skipped.map((s) => `${s.theatre}: ${s.reason}`).join("; ")}`, skipped });
+    }
+    await audit({
+      actor: adminActor(req),
+      resourceType: "food_item",
+      resourceId: created[0]._id,
+      resourceLabel: data.name,
+      action: "food.item.admin_create",
+      after: { price: data.price, stock: data.stock ?? null },
+      meta: { theatres: created.map((i) => i.theatreId), skipped },
+    });
+    res.status(201).json({ added: created.length, skipped, items: created.map(serializeFoodItem) });
+  } catch (error) {
+    return fail(res, error, "Failed to create the item");
+  }
+};
+
+// PATCH /admin/food/items/:id { ...fields, addToAllTheatres?: true, addToTheatreIds?: string[] }
+// Edits this theatre's item and can also copy it onto more theatres.
+export const updateItem = async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: "Item not found" });
+    const item = await FoodItem.findOne({ _id: req.params.id, isDeleted: false });
+    if (!item) return res.status(404).json({ message: "Item not found" });
+
+    const body = req.body || {};
+    const data = readItemBody(body, { partial: true });
+    delete data.isAvailable; // availability is the theatre's call; admins use Disable / Re-enable
+    const targets = (await pickTheatres({ allTheatres: body.addToAllTheatres, theatreIds: body.addToTheatreIds }, { required: false }))
+      .filter((t) => t.cinemaId !== item.theatreId);
+
+    const before = { name: item.name, price: item.price, stock: item.stock };
+    item.set(data);
+    await item.save();
+
+    const { created, skipped } = targets.length
+      ? await copyToTheatres(
+          { name: item.name, description: item.description, category: item.category, price: item.price, image: item.image, stock: item.stock },
+          targets
+        )
+      : { created: [], skipped: [] };
+
+    await audit({
+      actor: adminActor(req),
+      organizationId: item.organizationId,
+      resourceType: "food_item",
+      resourceId: item._id,
+      resourceLabel: item.name,
+      action: "food.item.admin_update",
+      before,
+      after: { name: item.name, price: item.price, stock: item.stock },
+      meta: { copiedTo: created.map((i) => i.theatreId), skipped },
+    });
+    res.json({ item: serializeFoodItem(item), added: created.length, skipped });
+  } catch (error) {
+    return fail(res, error, "Failed to update the item");
   }
 };
 
