@@ -34,6 +34,14 @@ import {
 } from "../services/booking-finalization.service.js";
 import { assertSeatLocksOwnedByUser } from "../services/seat-lock.service.js";
 import {
+  announceNewFoodOrder,
+  createFoodOrderForBooking,
+  priceFoodSelection,
+  releaseFoodStockForBooking,
+  reserveFoodStock,
+  toRupees as foodToRupees,
+} from "../../food/services/food-order.service.js";
+import {
   buildShowId,
   normalizeItemId,
   normalizeShowDate,
@@ -129,11 +137,14 @@ const refundCapturedPaymentToWallet = async ({
       });
       const amount = Number((order.amountPaise / 100).toFixed(2));
 
-      await Booking.updateOne(
+      const failedBooking = await Booking.updateOne(
         { _id: bookingId, userId, status: "pending" },
         { $set: { status: "failed" } },
         { session }
       );
+      if (failedBooking.modifiedCount > 0) {
+        await releaseFoodStockForBooking(bookingId, session);
+      }
 
       const [payment] = await Payment.create(
         [
@@ -268,6 +279,7 @@ export const preparePayment = async (req, res) => {
       seatIds,
       coupon,
       redeemReward = false,
+      food,
     } = req.body;
 
     if (!userId) {
@@ -351,8 +363,21 @@ export const preparePayment = async (req, res) => {
       total = 0;
     }
 
+    // Food is priced from the menu, never from the browser. Coupons and rewards apply to tickets only.
+    const pricedFood = await priceFoodSelection({ cinemaId: showContext.cinemaId, food });
+    const foodAmount = pricedFood?.totalRupees || 0;
+    total = Number((total + foodAmount).toFixed(2));
+
     res.json({
       finalAmount: total,
+      ticketAmount: Number((total - foodAmount).toFixed(2)),
+      foodAmount,
+      foodItems: (pricedFood?.lines || []).map((line) => ({
+        itemId: String(line.foodItemId),
+        name: line.name,
+        price: foodToRupees(line.price),
+        qty: line.qty,
+      })),
       verifiedSeats: normalizedSeatIds,
       rewardDiscount,
       rewardPointsToRedeem,
@@ -384,6 +409,7 @@ export const createOrder = async (req, res) => {
       coupon,
       showType,
       redeemReward = false,
+      food,
     } = req.body;
 
     const normalizedSeatIds = normalizeSeatIds(seatIds);
@@ -474,6 +500,14 @@ export const createOrder = async (req, res) => {
       total = 0;
     }
 
+    // Price the food on the server and take its stock inside this transaction,
+    // so a failure further down rolls the reservation back with everything else.
+    const pricedFood = await priceFoodSelection({ cinemaId: showContext.cinemaId, food, session });
+    if (pricedFood) {
+      await reserveFoodStock(pricedFood.lines, session);
+      total = Number((total + pricedFood.totalRupees).toFixed(2));
+    }
+
     const [createdBooking] = await Booking.create(
       [
         {
@@ -492,6 +526,18 @@ export const createOrder = async (req, res) => {
           showType: showType || "movie",
           rewardPointsRedeemed: rewardPointsToRedeem,
           rewardDiscount,
+          ...(pricedFood
+            ? {
+                food: pricedFood.lines.map((line) => ({
+                  foodItemId: String(line.foodItemId),
+                  name: line.name,
+                  price: line.price,
+                  qty: line.qty,
+                })),
+                foodStock: "reserved",
+                amounts: { food: pricedFood.totalRupees },
+              }
+            : {}),
         },
       ],
       { session }
@@ -527,6 +573,7 @@ export const createOrder = async (req, res) => {
       currency: "INR",
       rewardDiscount,
       rewardPointsRedeemed: rewardPointsToRedeem,
+      foodAmount: pricedFood?.totalRupees || 0,
       showId: showContext.showId,
     });
 
@@ -621,6 +668,7 @@ export const verifyPayment = async (req, res) => {
         const session = await mongoose.startSession();
         let orderVerified = false;
         let outcome;
+        let foodResult = null;
 
         try {
           await session.withTransaction(async () => {
@@ -688,6 +736,9 @@ export const verifyPayment = async (req, res) => {
             });
 
             await payment.save({ session });
+
+            // Same transaction as the confirmation: either both exist or neither does.
+            foodResult = await createFoodOrderForBooking({ booking, session });
 
             if (booking.userCouponId) {
               await markCollectedCouponUsed({
@@ -801,6 +852,7 @@ export const verifyPayment = async (req, res) => {
         }
 
         const { booking, showId, seatIds, earnedPoints } = outcome;
+        await announceNewFoodOrder(foodResult);
         emitAppEvent("booking:confirmed", {
           userId,
           bookingId: String(booking._id),
@@ -824,6 +876,7 @@ export const verifyPayment = async (req, res) => {
           paymentId: razorpay_payment_id,
           earnedPoints,
           showId,
+          foodOrderId: foodResult?.order ? String(foodResult.order._id) : undefined,
         };
       },
     });
@@ -848,10 +901,13 @@ export const markPaymentFailed = async (req, res) => {
       return res.status(400).json({ message: "Missing booking details" });
     }
 
-    await Booking.updateOne(
+    const failed = await Booking.updateOne(
       { _id: bookingId, userId, status: "pending" },
       { $set: { status: "failed" } }
     );
+    if (failed.modifiedCount > 0) {
+      await releaseFoodStockForBooking(bookingId);
+    }
 
     res.json({ success: true });
 
@@ -894,6 +950,7 @@ export const payWithWallet = async (req, res) => {
       },
       handler: async () => {
         const session = await mongoose.startSession();
+        let foodResult = null;
 
         try {
           session.startTransaction();
@@ -1000,6 +1057,8 @@ export const payWithWallet = async (req, res) => {
 
           await payment.save({ session });
 
+          foodResult = await createFoodOrderForBooking({ booking, session });
+
           if (booking.userCouponId) {
             await markCollectedCouponUsed({
               userId,
@@ -1101,6 +1160,7 @@ export const payWithWallet = async (req, res) => {
           }
 
           await session.commitTransaction();
+          await announceNewFoodOrder(foodResult);
           emitAppEvent("booking:confirmed", {
             userId,
             bookingId: String(booking._id),
@@ -1125,6 +1185,7 @@ export const payWithWallet = async (req, res) => {
             walletBalance: balanceAfter,
             earnedPoints,
             showId,
+            foodOrderId: foodResult?.order ? String(foodResult.order._id) : undefined,
           };
         } catch (error) {
           if (session.inTransaction()) {

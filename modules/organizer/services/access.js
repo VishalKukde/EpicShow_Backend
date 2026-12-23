@@ -23,6 +23,10 @@ export const PERMISSIONS = [
   "team.manage",
   "coupon.manage",
   "refund.manage",
+  "food.view",
+  "food.fulfil",
+  "food.manage",
+  "food.report",
 ];
 
 const OPERATIONS = [
@@ -39,10 +43,10 @@ const OPERATIONS = [
 
 export const ROLE_PERMISSIONS = {
   owner: PERMISSIONS,
-  manager: [...OPERATIONS, "payout.view", "report.export", "coupon.manage", "refund.manage"],
+  manager: [...OPERATIONS, "payout.view", "report.export", "coupon.manage", "refund.manage", "food.view", "food.fulfil", "food.manage", "food.report"],
   event_manager: OPERATIONS,
-  checkin_staff: ["checkin.manage"],
-  finance_manager: ["booking.view", "analytics.view", "payout.view", "report.export"],
+  checkin_staff: ["checkin.manage", "food.view", "food.fulfil"],
+  finance_manager: ["booking.view", "analytics.view", "payout.view", "report.export", "food.view", "food.report"],
 };
 
 /** These roles only reach the listings they were assigned. */

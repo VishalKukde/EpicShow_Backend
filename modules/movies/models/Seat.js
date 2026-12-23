@@ -12,6 +12,12 @@ const SeatSchema = new mongoose.Schema({
   unique: true
   },
 
+  // The organizer company that runs this theatre's food counter. Set by an admin.
+  organizationId: { type: mongoose.Schema.Types.ObjectId, ref: "Organization", default: null, index: true },
+  // Admin switch for food ordering at this theatre.
+  foodEnabled: { type: Boolean, default: true },
+  foodDisabledReason: { type: String, default: "" },
+
   // Set once an admin saves the layout; until then the legacy rules apply.
   customized: { type: Boolean, default: false },
   columns: { type: Number },

@@ -2,6 +2,7 @@ import Booking from "../../movies/models/Booking.js";
 import SportBooking from "../../sports/models/Booking.js";
 import Payment from "../../movies/models/Payment.js";
 import { getPlatformSettings } from "../service/platform.service.js";
+import { releaseFoodStockForBookings } from "../../food/services/food-order.service.js";
 
 /**
  * Expires checkouts that were never paid for.
@@ -76,6 +77,11 @@ export async function expireStaleBookings() {
     );
 
     expiredCount += result.modifiedCount || 0;
+
+    // Abandoned checkouts give their reserved food stock back.
+    if (model === Booking) {
+      await releaseFoodStockForBookings(toExpire);
+    }
   }
 
   return { expiredCount, cutoff };

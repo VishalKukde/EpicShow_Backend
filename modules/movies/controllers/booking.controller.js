@@ -9,6 +9,8 @@ import User from "../../user/model/User.js";
 import RewardTransaction from "../../wallet/model/RewardTransaction.js";
 import { emitSeatUnlocked } from "../socket/show.socket.js";
 import { getShowStartTime, toIdString } from "../utils/show.utils.js";
+import FoodOrder from "../../food/models/FoodOrder.js";
+import { announceFoodCancelled, cancelFoodOrderForBooking, serializeFoodOrder } from "../../food/services/food-order.service.js";
 import mongoose from "mongoose";
 import { emitAppEvent } from "../../../utils/appEvents.js";
 
@@ -48,9 +50,12 @@ export const getBooking = async (req, res) => {
         (await Payment.findOne({ bookingId: booking._id, paymentId: booking.paymentId }))) ||
       (await Payment.findOne({ bookingId: booking._id }));
 
+    const foodOrder = booking.foodOrderId ? await FoodOrder.findOne({ bookingId: booking._id }).lean() : null;
+
     res.json({
       booking,
       payment,
+      foodOrder: foodOrder ? serializeFoodOrder(foodOrder) : null,
     });
 
   } catch (err) {
@@ -110,6 +115,18 @@ export const getAllMovieBookings = async (req, res) => {
         },
       },
       { $unwind: { path: "$payment", preserveNullAndEmptyArrays: true } },
+
+      // Food order (status and lines) for the booking card.
+      {
+        $lookup: {
+          from: "food_orders",
+          localField: "_id",
+          foreignField: "bookingId",
+          as: "foodOrder",
+          pipeline: [{ $project: { orderNo: 1, status: 1, totalAmount: 1, items: 1 } }],
+        },
+      },
+      { $unwind: { path: "$foodOrder", preserveNullAndEmptyArrays: true } },
 
       // ⭐ Extract hour & minute
       {
@@ -349,6 +366,7 @@ export const cancelBooking = async (req, res) => {
 
     session = await mongoose.startSession();
     let outcome;
+    let cancelledFoodOrder = null;
 
     await session.withTransaction(async () => {
       const booking = await Booking.findOne({ _id: bookingId, userId }).session(session);
@@ -389,6 +407,11 @@ export const cancelBooking = async (req, res) => {
         throw createHttpError("Payment not found", 404);
       }
 
+      // A pending food order is cancelled and its stock returned; food that is already
+      // prepared blocks the cancellation unless the admin setting allows refunding it.
+      // The food amount is part of the payment, so it is refunded with the tickets below.
+      cancelledFoodOrder = await cancelFoodOrderForBooking({ booking, session });
+
       booking.status = "cancelled";
       await booking.save({ session });
 
@@ -413,6 +436,7 @@ export const cancelBooking = async (req, res) => {
     });
 
     const { booking, releasedSeats, ...refund } = outcome;
+    announceFoodCancelled(cancelledFoodOrder);
 
     emitAppEvent("booking:cancelled", {
       userId,

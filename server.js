@@ -58,6 +58,11 @@ import scannerRoutes from "./modules/organizer/routes/scanner.routes.js";
 import pushRoutes from "./modules/push/routes/push.routes.js";
 import adminMarketplaceRoutes from "./modules/organizer/routes/admin-marketplace.routes.js";
 import { startListingLifecycleJob } from "./modules/organizer/jobs/listing-lifecycle.job.js";
+import foodRoutes from "./modules/food/routes/food.routes.js";
+import organizerFoodRoutes from "./modules/food/routes/organizer-food.routes.js";
+import adminFoodRoutes from "./modules/food/routes/admin-food.routes.js";
+import { initializeFoodSocket } from "./modules/food/socket/food.socket.js";
+import { startFoodJob } from "./modules/food/jobs/food.job.js";
 import { startAutoSettlementJob } from "./modules/organizer/jobs/auto-settlement.job.js";
 import dns from "dns";
 
@@ -177,9 +182,12 @@ app.use("/", splitRoutes);
 app.use("/tmdb", tmdbRoutes);
 app.use("/chat", chatRoutes);
 app.use("/admin/marketplace", adminMarketplaceRoutes);
+app.use("/food", foodRoutes);
+app.use("/organizer/food", organizerFoodRoutes);
 app.use("/organizer", organizerRoutes);
 app.use("/scanner", scannerRoutes);
 app.use("/push", pushRoutes);
+app.use("/admin/food", adminFoodRoutes);
 app.use("/admin", adminRoutes);
 app.use("/refunds", refundRoutes);
 app.use("/referrals", referralRoutes);
@@ -207,6 +215,7 @@ const io = new Server(server, {
 initializeChatSocket(io);
 initializeShowSocket(io);
 initializePlatformSocket(io);
+initializeFoodSocket(io);
 registerAlertListeners();
 
 server.listen(process.env.PORT || 5000, () => {
@@ -219,6 +228,7 @@ server.listen(process.env.PORT || 5000, () => {
   startReminderJob();
   startListingLifecycleJob();
   startAutoSettlementJob();
+  startFoodJob();
   startReferralRewardJob();
   initializeKnowledgeBase();
   initializeNotificationWorker();

@@ -913,6 +913,11 @@ export const removeMember = handle(async (req, res) => {
 });
 
 export const activity = handle(async (req, res) => {
-  const logs = await AuditLog.find({ organizationId: req.org._id }).sort({ createdAt: -1 }).limit(50).select("-before -after").lean();
-  res.json({ logs });
+  const { limit, number, skip } = pageOf(req);
+  const filter = { organizationId: req.org._id };
+  const [logs, total] = await Promise.all([
+    AuditLog.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).select("-before -after").lean(),
+    AuditLog.countDocuments(filter),
+  ]);
+  res.json({ logs, total, page: number, pages: Math.max(Math.ceil(total / limit), 1) });
 });

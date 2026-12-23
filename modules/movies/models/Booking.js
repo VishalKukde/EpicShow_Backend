@@ -53,6 +53,23 @@ const BookingSchema = new mongoose.Schema({
     min: 0,
   },
 
+  // Food & drinks chosen at checkout. Prices are paise snapshots taken on the server.
+  food: {
+    type: [{ _id: false, foodItemId: String, name: String, price: Number, qty: Number }],
+    default: undefined,
+  },
+  // Stock reservation for `food`: reserved at checkout, consumed on payment, released otherwise.
+  foodStock: {
+    type: String,
+    enum: ["none", "reserved", "consumed", "released"],
+    default: "none",
+  },
+  foodOrderId: { type: mongoose.Schema.Types.ObjectId, ref: "FoodOrder", default: null },
+  // Rupees, like `amount`. `amount` already includes `amounts.food`.
+  amounts: {
+    food: { type: Number, default: 0, min: 0 },
+  },
+
   status: {
     type: String,
     enum: ["pending", "paid", "failed", "cancelled", "expired"],
