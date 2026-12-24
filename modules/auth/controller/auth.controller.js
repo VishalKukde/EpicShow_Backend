@@ -19,6 +19,10 @@ const accessMaxAge = 15 * 60 * 1000; // 15 minutes
 const isHttpsRequest = (req) =>
     req.secure || req.headers["x-forwarded-proto"] === "https";
 
+/** Native app clients send "X-Client: mobile". Only then are refresh tokens exchanged in JSON bodies. */
+export const isMobileClient = (req) =>
+    String(req.get?.("x-client") || req.headers?.["x-client"] || "").trim().toLowerCase() === "mobile";
+
 const cookieOptions = (req, maxAge) => {
     const isHttps = isHttpsRequest(req);
 
@@ -132,6 +136,7 @@ export const startSession = async (req, res, user, remember) => {
 
     res.json({
         accessToken,
+        ...(isMobileClient(req) ? { refreshToken } : {}),
         sessionId,
         user: {
             id: user._id,
@@ -150,8 +155,27 @@ export const startSession = async (req, res, user, remember) => {
     });
 };
 
+const publicUser = (user) => ({
+    id: user._id,
+    name: user.name,
+    email: user.email,
+    avatar: user.avatar,
+    phone: user.phone,
+    status: user.status || "Active",
+    lastLogin: user.lastLogin,
+    role: user.role,
+    membership: user.membership,
+    walletBalance: user.walletBalance,
+    preferences: user.preferences,
+    rewardPoints: user.rewardPoints,
+});
+
 export const refresh = asyncHandler(async (req, res) => {
-    const refreshToken = req.cookies.refreshToken;
+    // A native app has no cookie jar it can rely on, so it sends the token in the body.
+    // Body tokens are honoured only for X-Client: mobile, and are rotated on every use.
+    const bodyToken = req.body?.refreshToken;
+    const useBody = isMobileClient(req) && typeof bodyToken === "string" && bodyToken.length > 0;
+    const refreshToken = useBody ? bodyToken : req.cookies.refreshToken;
 
     if (!refreshToken) {
         return res.status(401).json({ message: "No refresh token" });
@@ -176,6 +200,35 @@ export const refresh = asyncHandler(async (req, res) => {
         const tokenVersion = Number(decoded?.tokenVersion ?? 0);
         if (tokenVersion !== Number(user.tokenVersion ?? 0)) {
             return res.status(403).json({ message: "Refresh token expired. Please login again." });
+        }
+
+        if (useBody) {
+            // Mobile: the presented token must be the session's CURRENT token, so a token
+            // that was already rotated (replayed or stolen) is rejected. The swap is atomic.
+            const lifetimeSec = Math.max(Number(decoded.exp) - Number(decoded.iat), 60);
+            const rotated = generateRefreshToken(user, lifetimeSec, decoded.sessionId || null);
+            const session = await UserSession.findOneAndUpdate(
+                { userId: user._id, status: "active", refreshToken },
+                {
+                    $set: {
+                        refreshToken: rotated,
+                        lastActiveAt: new Date(),
+                        expiresAt: new Date(Date.now() + lifetimeSec * 1000),
+                    },
+                },
+                { new: true }
+            );
+
+            if (!session) {
+                return res.status(401).json({ message: "Session revoked or expired" });
+            }
+
+            return res.json({
+                accessToken: generateAccessToken(user, "15m", session.sessionId),
+                refreshToken: rotated,
+                sessionId: session.sessionId,
+                user: publicUser(user),
+            });
         }
 
         // Verify session is active
@@ -204,20 +257,7 @@ export const refresh = asyncHandler(async (req, res) => {
         res.json({
             accessToken: newAccessToken,
             sessionId: session.sessionId,
-            user: {
-                id: user._id,
-                name: user.name,
-                email: user.email,
-                avatar: user.avatar,
-                phone: user.phone,
-                status: user.status || "Active",
-                lastLogin: user.lastLogin,
-                role: user.role,
-                membership: user.membership,
-                walletBalance: user.walletBalance,
-                preferences: user.preferences,
-                rewardPoints: user.rewardPoints,
-            },
+            user: publicUser(user),
         });
     } catch {
         return res.status(403).json({ message: "Invalid refresh token" });
@@ -225,7 +265,11 @@ export const refresh = asyncHandler(async (req, res) => {
 });
 
 export const logout = asyncHandler(async (req, res) => {
-    const refreshToken = req.cookies.refreshToken;
+    const bodyToken = req.body?.refreshToken;
+    const refreshToken =
+        isMobileClient(req) && typeof bodyToken === "string" && bodyToken
+            ? bodyToken
+            : req.cookies.refreshToken;
     const sessionId = req.sessionId;
 
     if (refreshToken || sessionId) {

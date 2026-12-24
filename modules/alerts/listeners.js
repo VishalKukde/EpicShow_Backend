@@ -9,6 +9,7 @@ import {
 } from "./services/message.service.js";
 import { notifySeatFreed } from "./services/show-alert.service.js";
 import { sendPushToUsers } from "../push/service/push.service.js";
+import { pushToApp } from "../push/service/expo-push.service.js";
 
 const findRecipient = (userId) => User.findById(userId).select("name email").lean();
 
@@ -19,6 +20,7 @@ const sendConfirmationEmail = async ({ userId, bookingId, category }) => {
   ]);
   if (!user || !view) return;
 
+  pushToApp(userId, { title: "Booking confirmed", body: view.title, data: { type: "booking_confirmed", bookingId: String(bookingId), category: view.category || category } });
   await sendAlertEmail({
     to: user.email,
     subject: `Booking confirmed: ${view.title}`,
@@ -66,6 +68,7 @@ const sendRefundEmail = async ({ userId, amount, bookingId }) => {
   // A booking that never completed has no ticket to show.
   const hasTicket = view && !["pending", "failed"].includes(view.status);
 
+  pushToApp(userId, { title: "Refund credited", body: `${formatAmount(amount)} was added to your wallet.`, data: { type: "refund_credited", ...(bookingId ? { bookingId: String(bookingId) } : {}) } });
   await sendAlertEmail({
     to: user.email,
     subject: `Refund of ${formatAmount(amount)} added to your wallet`,

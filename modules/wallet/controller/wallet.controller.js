@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import User from "../../user/model/User.js";
 import { WalletTransaction } from "../model/WalletTransaction.js";
 import { razorpay } from "../../../config/razorpay.js";
+import { pushToApp } from "../../push/service/expo-push.service.js";
 import { consumePaymentOrder, recordPaymentOrder } from "../../../utils/paymentOrder.js";
 
 const MIN_TOPUP = 1;
@@ -79,8 +80,11 @@ export const createWalletOrder = async (req, res) => {
     res.json({
       orderId: order.id,
       amount,
+      amountInPaise,
       bonusAmount,
       currency: "INR",
+      // Public Razorpay key id (safe to expose) so a native client can open checkout.
+      keyId: process.env.RAZORPAY_KEY_ID,
     });
   } catch (err) {
     console.error("createWalletOrder error:", err);
@@ -177,6 +181,7 @@ export const verifyWalletPayment = async (req, res) => {
       };
     });
 
+    pushToApp(req.user.id, { title: "Wallet credited", body: `₹${result.totalCreditedAmount.toFixed(2)} was added to your wallet.`, data: { type: "wallet_credited" } });
     return res.json(result);
   } catch (err) {
     console.error("verifyWalletPayment error:", err);

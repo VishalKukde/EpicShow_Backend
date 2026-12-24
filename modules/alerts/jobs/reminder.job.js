@@ -7,6 +7,7 @@ import { getShowStartTime } from "../../movies/utils/show.utils.js";
 import ReminderLog from "../models/ReminderLog.js";
 import { istDate, loadBookingView } from "../services/booking-view.service.js";
 import { bookingRows, notifyUser, sendAlertEmail } from "../services/message.service.js";
+import { pushToApp } from "../../push/service/expo-push.service.js";
 import { sendReleaseAlerts } from "../services/show-alert.service.js";
 
 const LEAD_MS = 3 * 60 * 60 * 1000;
@@ -65,6 +66,7 @@ const remind = async ({ id, category }) => {
     dedupeKey: `reminder:${id}`,
     path: view.ticketPath,
   });
+  pushToApp(view.userId, { title, body: message, data: { type: "show_reminder", bookingId: id, category } });
   await sendAlertEmail({
     to: user.email,
     subject: `${title}: ${view.title}`,

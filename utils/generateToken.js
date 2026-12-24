@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import jwt from "jsonwebtoken";
 
 export const generateAccessToken = (user, expiresIn = "15m", sessionId = null) => {
@@ -22,6 +23,7 @@ export const generateRefreshToken = (user, expiresIn = "7d", sessionId = null) =
   return jwt.sign(
     payload,
     process.env.JWT_REFRESH_SECRET,
-    { expiresIn }
+    // jti makes every issued token unique, so a rotated token never equals its predecessor.
+    { expiresIn, jwtid: crypto.randomUUID() }
   );
 };
